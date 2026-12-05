@@ -1,0 +1,1023 @@
+import os
+import time
+import math
+import json
+import numpy as np
+import cv2
+from PIL import Image
+
+Image.MAX_IMAGE_PIXELS = None
+
+IMAGE_EXTS = {'.jpg', '.jpeg', '.png', '.bmp', '.tif', '.tiff'}
+STANDARD_BAR_UM = [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000]
+
+
+def list_images(folder_path):
+    files = []
+    for name in sorted(os.listdir(folder_path)):
+        ext = os.path.splitext(name)[1].lower()
+        if ext in IMAGE_EXTS:
+            full = os.path.join(folder_path, name)
+            if os.path.isfile(full):
+                files.append(full)
+    return files
+
+
+def discover_sample_folders(path):
+    """
+    If `path` directly contains >= 2 images, return [path].
+    Otherwise, look one level down for subfolders that contain >= 2 images.
+    """
+    if not os.path.isdir(path):
+        return []
+    direct = list_images(path)
+    if len(direct) >= 2:
+        return [os.path.normpath(path)]
+    subfolders = []
+    for name in sorted(os.listdir(path)):
+        sub = os.path.join(path, name)
+        if os.path.isdir(sub) and name.lower() not in ('stitched', 'output', '__pycache__'):
+            if len(list_images(sub)) >= 2:
+                subfolders.append(os.path.normpath(sub))
+    return subfolders
+
+
+def imread_unicode(path):
+    if not path or not os.path.isfile(path):
+        return None
+    data = np.fromfile(path, dtype=np.uint8)
+    if data.size == 0:
+        return None
+    return cv2.imdecode(data, cv2.IMREAD_COLOR)
+
+
+def imwrite_unicode(path, img, quality=95):
+    ext = os.path.splitext(path)[1].lower()
+    if not ext:
+        path = path + '.jpg'
+        ext = '.jpg'
+    h, w = img.shape[:2]
+    if ext in ('.jpg', '.jpeg') and (w > 65500 or h > 65500):
+        raise RuntimeError(f"图像尺寸 ({w}×{h}) 超过 JPEG 65500 px 上限，请改用 PNG 或 TIFF 格式保存。")
+    if ext in ('.tif', '.tiff'):
+        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        Image.fromarray(rgb).save(path, compression='tiff_lzw')
+        return
+    params = []
+    if ext in ('.jpg', '.jpeg'):
+        params = [int(cv2.IMWRITE_JPEG_QUALITY), quality]
+    elif ext == '.png':
+        params = [int(cv2.IMWRITE_PNG_COMPRESSION), 3]
+    ok, buf = cv2.imencode(ext, img, params)
+    if not ok:
+        raise RuntimeError(f"编码保存图片失败: {path}")
+    buf.tofile(path)
+
+
+def make_highpass(gray, sigma=25.0):
+    g = gray.astype(np.float32)
+    h, w = g.shape
+    small = cv2.resize(g, (max(1, w // 4), max(1, h // 4)), interpolation=cv2.INTER_AREA)
+    blur_small = cv2.GaussianBlur(small, (0, 0), sigma / 4.0)
+    blur = cv2.resize(blur_small, (w, h), interpolation=cv2.INTER_LINEAR)
+    return g - blur
+
+
+def extract_sift_clahe(gray, scale=0.25, nfeatures=6000, contrast_thresh=0.015):
+    h, w = gray.shape[:2]
+    small = cv2.resize(gray, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
+    clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(16, 16))
+    enh = clahe.apply(small)
+    sift = cv2.SIFT_create(nfeatures=nfeatures, contrastThreshold=contrast_thresh)
+    kps, desc = sift.detectAndCompute(enh, None)
+    pts = np.array([kp.pt for kp in kps], dtype=np.float32) if kps else np.zeros((0, 2), dtype=np.float32)
+    return pts, desc
+
+
+def ransac_translation(pts1, pts2, thresh=4.0, n_iter=600):
+    if len(pts1) < 4:
+        return None, 0, np.zeros(len(pts1), dtype=bool)
+    diffs = pts1 - pts2
+    n = len(diffs)
+    best_inliers = None
+    best_count = 0
+
+    if n <= n_iter:
+        indices = np.arange(n)
+    else:
+        rng = np.random.default_rng(42)
+        indices = rng.choice(n, size=n_iter, replace=False)
+
+    t2 = thresh * thresh
+    for idx in indices:
+        d = diffs[idx]
+        dist2 = np.sum((diffs - d) ** 2, axis=1)
+        mask = dist2 < t2
+        cnt = int(np.sum(mask))
+        if cnt > best_count:
+            best_count = cnt
+            best_inliers = mask
+
+    if best_inliers is None or best_count < 4:
+        return None, 0, np.zeros(n, dtype=bool)
+
+    inlier_diffs = diffs[best_inliers]
+    est = np.median(inlier_diffs, axis=0)
+    dist2 = np.sum((diffs - est) ** 2, axis=1)
+    best_inliers = dist2 < t2
+    best_count = int(np.sum(best_inliers))
+    if best_count >= 4:
+        est = np.mean(diffs[best_inliers], axis=0)
+    return est, best_count, best_inliers
+
+
+def refine_translation_ncc(hp1, hp2, init_dx, init_dy, search_radius=24):
+    h1, w1 = hp1.shape[:2]
+    h2, w2 = hp2.shape[:2]
+    dx0 = int(round(init_dx))
+    dy0 = int(round(init_dy))
+
+    x1_start = max(0, dx0)
+    y1_start = max(0, dy0)
+    x1_end = min(w1, dx0 + w2)
+    y1_end = min(h1, dy0 + h2)
+
+    ow = x1_end - x1_start
+    oh = y1_end - y1_start
+    if ow < 2 * search_radius + 64 or oh < 2 * search_radius + 64:
+        return float(init_dx), float(init_dy), 0.0
+
+    t_x1_start = x1_start + search_radius
+    t_y1_start = y1_start + search_radius
+    t_x1_end = x1_end - search_radius
+    t_y1_end = y1_end - search_radius
+
+    t_x2_start = t_x1_start - dx0
+    t_y2_start = t_y1_start - dy0
+    t_x2_end = t_x1_end - dx0
+    t_y2_end = t_y1_end - dy0
+
+    if t_x2_start < 0 or t_y2_start < 0 or t_x2_end > w2 or t_y2_end > h2:
+        return float(init_dx), float(init_dy), 0.0
+
+    s_x1_start = t_x1_start - search_radius
+    s_y1_start = t_y1_start - search_radius
+    s_x1_end = t_x1_end + search_radius
+    s_y1_end = t_y1_end + search_radius
+
+    templ = hp2[t_y2_start:t_y2_end, t_x2_start:t_x2_end]
+    search = hp1[s_y1_start:s_y1_end, s_x1_start:s_x1_end]
+
+    res = cv2.matchTemplate(search, templ, cv2.TM_CCOEFF_NORMED)
+    _, max_val, _, max_loc = cv2.minMaxLoc(res)
+    mx, my = max_loc
+
+    sub_x, sub_y = float(mx), float(my)
+    rh, rw = res.shape
+    if 0 < mx < rw - 1:
+        v_l, v_c, v_r = res[my, mx - 1], res[my, mx], res[my, mx + 1]
+        denom = (v_l - 2 * v_c + v_r)
+        if abs(denom) > 1e-9:
+            sub_x += 0.5 * (v_l - v_r) / denom
+    if 0 < my < rh - 1:
+        v_u, v_c, v_d = res[my - 1, mx], res[my, mx], res[my + 1, mx]
+        denom = (v_u - 2 * v_c + v_d)
+        if abs(denom) > 1e-9:
+            sub_y += 0.5 * (v_u - v_d) / denom
+
+    refined_dx = dx0 + (sub_x - search_radius)
+    refined_dy = dy0 + (sub_y - search_radius)
+    return float(refined_dx), float(refined_dy), float(max_val)
+
+
+def is_connected(n, edges):
+    adj = {i: [] for i in range(n)}
+    for e in edges:
+        i, j = e[0], e[1]
+        adj[i].append(j)
+        adj[j].append(i)
+    visited = set()
+    stack = [0]
+    while stack:
+        u = stack.pop()
+        if u not in visited:
+            visited.add(u)
+            stack.extend(adj[u])
+    return len(visited) == n, visited
+
+
+def get_components(n, edges):
+    adj = {i: [] for i in range(n)}
+    for e in edges:
+        i, j = e[0], e[1]
+        adj[i].append(j)
+        adj[j].append(i)
+    visited = set()
+    comps = []
+    for start in range(n):
+        if start not in visited:
+            comp = []
+            stack = [start]
+            while stack:
+                u = stack.pop()
+                if u not in visited:
+                    visited.add(u)
+                    comp.append(u)
+                    stack.extend(adj[u])
+            comps.append(comp)
+    return comps
+
+
+def solve_global_positions(n_tiles, edges):
+    m = len(edges)
+    A = np.zeros((m, n_tiles - 1), dtype=np.float64)
+    bx = np.zeros(m, dtype=np.float64)
+    by = np.zeros(m, dtype=np.float64)
+
+    for k, (i, j, dx, dy, w) in enumerate(edges):
+        sw = math.sqrt(max(w, 1e-6))
+        if i > 0:
+            A[k, i - 1] = -sw
+        if j > 0:
+            A[k, j - 1] = sw
+        bx[k] = dx * sw
+        by[k] = dy * sw
+
+    px, _, _, _ = np.linalg.lstsq(A, bx, rcond=None)
+    py, _, _, _ = np.linalg.lstsq(A, by, rcond=None)
+
+    pos = np.zeros((n_tiles, 2), dtype=np.float64)
+    pos[1:, 0] = px
+    pos[1:, 1] = py
+
+    residuals = []
+    for i, j, dx, dy, w in edges:
+        ex = (pos[j, 0] - pos[i, 0]) - dx
+        ey = (pos[j, 1] - pos[i, 1]) - dy
+        residuals.append(math.hypot(ex, ey))
+
+    return pos, residuals
+
+
+def compute_tile_gains(imgs, pos, edges):
+    n = len(imgs)
+    h, w = imgs[0].shape[:2]
+    gains = np.ones((n, 3), dtype=np.float64)
+
+    obs = []
+    observed_tiles = set()
+    for i, j, _, _, _ in edges:
+        dx = int(round(pos[j, 0] - pos[i, 0]))
+        dy = int(round(pos[j, 1] - pos[i, 1]))
+        x1_s, y1_s = max(0, dx), max(0, dy)
+        x1_e, y1_e = min(w, dx + w), min(h, dy + h)
+        if x1_e - x1_s < 50 or y1_e - y1_s < 50:
+            continue
+        roi1 = imgs[i][y1_s:y1_e:4, x1_s:x1_e:4]
+        roi2 = imgs[j][y1_s - dy:y1_e - dy:4, x1_s - dx:x1_e - dx:4]
+        m1 = roi1.mean(axis=(0, 1))
+        m2 = roi2.mean(axis=(0, 1))
+        if np.all(m1 > 10) and np.all(m2 > 10):
+            obs.append((i, j, m1, m2))
+            observed_tiles.add(i)
+            observed_tiles.add(j)
+
+    if not obs:
+        return gains
+
+    unobserved = [i for i in range(n) if i not in observed_tiles]
+    extra_rows = 1 + len(unobserved)
+
+    for c in range(3):
+        A = np.zeros((len(obs) + extra_rows, n), dtype=np.float64)
+        b = np.zeros(len(obs) + extra_rows, dtype=np.float64)
+        for k, (i, j, m1, m2) in enumerate(obs):
+            A[k, i] = -1.0
+            A[k, j] = 1.0
+            b[k] = math.log(m1[c] / m2[c])
+        row_idx = len(obs)
+        # Anchor unobserved dark tiles to log(g) = 0
+        for u in unobserved:
+            A[row_idx, u] = 1.0
+            b[row_idx] = 0.0
+            row_idx += 1
+        # Zero-sum constraint over observed tiles
+        for o in observed_tiles:
+            A[row_idx, o] = 1.0
+        b[row_idx] = 0.0
+        log_g, _, _, _ = np.linalg.lstsq(A, b, rcond=None)
+        g = np.exp(log_g)
+        gains[:, c] = np.clip(g, 0.85, 1.15)
+
+    return gains
+
+
+def make_feather_weight(h, w, power=2.0):
+    y = np.minimum(np.arange(h, dtype=np.float32) + 1.0, np.arange(h, 0, -1, dtype=np.float32))
+    x = np.minimum(np.arange(w, dtype=np.float32) + 1.0, np.arange(w, 0, -1, dtype=np.float32))
+    dist = np.minimum(y[:, None], x[None, :])
+    dist = dist / dist.max()
+    wmap = np.power(dist, power) + 1e-4
+    return wmap.astype(np.float32)
+
+
+def find_largest_inscribed_rect(valid_mask, step=16):
+    """Find largest axis-aligned rectangle strictly inside valid_mask (True)."""
+    H, W = valid_mask.shape
+    if H < step or W < step:
+        return (0, 0, W, H)
+    sh = H // step
+    sw = W // step
+    trimmed = valid_mask[:sh * step, :sw * step]
+    small = trimmed.reshape(sh, step, sw, step).all(axis=(1, 3))
+
+    heights = np.zeros(sw, dtype=np.int32)
+    best_area = 0
+    best_rect = (0, 0, W, H)
+
+    for r in range(sh):
+        row = small[r]
+        heights = np.where(row, heights + 1, 0)
+        stack = []
+        for c in range(sw + 1):
+            cur_h = int(heights[c]) if c < sw else 0
+            start = c
+            while stack and stack[-1][1] > cur_h:
+                idx, hh = stack.pop()
+                area = hh * (c - idx)
+                if area > best_area:
+                    best_area = area
+                    x1 = idx * step
+                    x2 = c * step
+                    y1 = (r - hh + 1) * step
+                    y2 = (r + 1) * step
+                    best_rect = (x1, y1, x2, y2)
+                start = idx
+            stack.append((start, cur_h))
+
+    return best_rect
+
+
+def match_pair_sift(pts1, desc1, pts2, desc2, scale, w, h, ratio=0.75, min_inliers=8, thresh=4.0):
+    if desc1 is None or desc2 is None or len(pts1) < min_inliers or len(pts2) < min_inliers:
+        return None
+    bf = cv2.BFMatcher(cv2.NORM_L2)
+    matches = bf.knnMatch(desc1, desc2, k=2)
+    good = []
+    for m_pair in matches:
+        if len(m_pair) == 2 and m_pair[0].distance < ratio * m_pair[1].distance:
+            good.append(m_pair[0])
+    if len(good) < min_inliers:
+        return None
+    p1 = np.array([pts1[m.queryIdx] for m in good], dtype=np.float32)
+    p2 = np.array([pts2[m.trainIdx] for m in good], dtype=np.float32)
+    est, cnt, _ = ransac_translation(p1, p2, thresh=thresh)
+    if est is None or cnt < min_inliers:
+        return None
+    dx_full = float(est[0] / scale)
+    dy_full = float(est[1] / scale)
+    ow = w - abs(dx_full)
+    oh = h - abs(dy_full)
+    if ow <= 0.05 * w or oh <= 0.05 * h:
+        return None
+    if math.hypot(dx_full, dy_full) < 0.05 * min(w, h):
+        return None
+    return dx_full, dy_full, cnt
+
+
+def stitch_folder(
+    folder_path,
+    out_dir,
+    out_format='jpg',
+    jpg_quality=95,
+    crop_black=False,
+    save_preview=True,
+    preview_max_dim=2400,
+    progress_cb=None,
+    cancel_check=None,
+):
+    def emit(pct, msg):
+        if progress_cb:
+            progress_cb(pct, msg)
+
+    def check_cancel():
+        if cancel_check and cancel_check():
+            raise InterruptedError("用户已取消拼接")
+
+    t0 = time.time()
+    files = list_images(folder_path)
+    n = len(files)
+    if n < 2:
+        raise RuntimeError(f"文件夹中有效图片少于 2 张: {folder_path}")
+
+    sample_name = os.path.basename(os.path.normpath(folder_path))
+    emit(5, f"[{sample_name}] 正在读取 {n} 张原图并提取特征...")
+
+    imgs = []
+    grays = []
+    hps = []
+    sift1 = []
+    expected_shape = None
+    for idx, f in enumerate(files):
+        check_cancel()
+        img = imread_unicode(f)
+        if img is None:
+            raise RuntimeError(f"无法读取或图片已损坏: {os.path.basename(f)}")
+        if expected_shape is None:
+            expected_shape = img.shape[:2]
+        elif img.shape[:2] != expected_shape:
+            eh, ew = expected_shape
+            ih, iw = img.shape[:2]
+            raise RuntimeError(
+                f"图片尺寸不一致: {os.path.basename(f)} 为 {iw}×{ih}，与首张图 {ew}×{eh} 不同。"
+            )
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        imgs.append(img)
+        grays.append(gray)
+        hps.append(make_highpass(gray, sigma=25.0))
+        sift1.append(extract_sift_clahe(gray, scale=0.25, nfeatures=6000, contrast_thresh=0.015))
+        emit(5 + int(25 * (idx + 1) / n), f"[{sample_name}] 特征提取 ({idx + 1}/{n})")
+
+    h, w = expected_shape
+
+    emit(32, f"[{sample_name}] 正在匹配相邻图像重叠区域...")
+    refined_map = {}
+    total_pairs = n * (n - 1) // 2
+    pair_done = 0
+    for i in range(n):
+        for j in range(i + 1, n):
+            check_cancel()
+            pair_done += 1
+            res = match_pair_sift(
+                sift1[i][0], sift1[i][1], sift1[j][0], sift1[j][1],
+                scale=0.25, w=w, h=h, ratio=0.75, min_inliers=10, thresh=4.0
+            )
+            if res is not None:
+                dx_init, dy_init, cnt = res
+                dx_ref, dy_ref, ncc = refine_translation_ncc(hps[i], hps[j], dx_init, dy_init, search_radius=24)
+                if ncc >= 0.45 or (ncc >= 0.28 and cnt >= 25):
+                    weight = max(ncc, 0.1) ** 2 * math.sqrt(cnt)
+                    refined_map[(i, j)] = (dx_ref, dy_ref, weight, ncc, cnt)
+        emit(32 + int(28 * pair_done / max(1, total_pairs)), f"[{sample_name}] 亚像素配准 ({pair_done}/{total_pairs})")
+
+    del sift1
+
+    deg = [0] * n
+    for (i, j) in refined_map:
+        deg[i] += 1
+        deg[j] += 1
+    connected, _ = is_connected(n, list(refined_map.keys()))
+    weak_tiles = {i for i in range(n) if deg[i] < 2}
+
+    if not connected or weak_tiles:
+        emit(62, f"[{sample_name}] 检测到低纹理区域，启动高灵敏度二次匹配...")
+        sift2 = {}
+        for i in range(n):
+            check_cancel()
+            sift2[i] = extract_sift_clahe(grays[i], scale=0.5, nfeatures=10000, contrast_thresh=0.008)
+        for i in range(n):
+            for j in range(i + 1, n):
+                check_cancel()
+                if (i, j) in refined_map:
+                    continue
+                if connected and (i not in weak_tiles and j not in weak_tiles):
+                    continue
+                res = match_pair_sift(
+                    sift2[i][0], sift2[i][1], sift2[j][0], sift2[j][1],
+                    scale=0.5, w=w, h=h, ratio=0.78, min_inliers=6, thresh=5.0
+                )
+                if res is None:
+                    continue
+                dx_init, dy_init, cnt = res
+                dx_ref, dy_ref, ncc = refine_translation_ncc(hps[i], hps[j], dx_init, dy_init, search_radius=28)
+                if ncc >= 0.35 or (ncc >= 0.20 and cnt >= 15):
+                    weight = max(ncc, 0.1) ** 2 * math.sqrt(cnt)
+                    refined_map[(i, j)] = (dx_ref, dy_ref, weight, ncc, cnt)
+        del sift2
+
+    # Release registration scratch buffers early to keep peak RAM low
+    del grays, hps
+
+    refined_edges = [(i, j, *vals) for (i, j), vals in sorted(refined_map.items())]
+    connected, _ = is_connected(n, refined_edges)
+    if not connected:
+        comps = get_components(n, refined_edges)
+        raise RuntimeError(f"部分图片无法自动连通（连通分组数: {len(comps)}），请检查图片是否有重叠区域。")
+
+    emit(70, f"[{sample_name}] 正在全局平差优化坐标...")
+    active_edges = [(i, j, dx, dy, wt) for (i, j, dx, dy, wt, ncc, cnt) in refined_edges]
+    pos, residuals = solve_global_positions(n, active_edges)
+
+    while len(active_edges) > n - 1:
+        order = np.argsort(residuals)[::-1]
+        pruned = False
+        for idx_e in order:
+            if residuals[idx_e] <= 5.0:
+                break
+            test_edges = active_edges[:idx_e] + active_edges[idx_e + 1:]
+            ok, _ = is_connected(n, test_edges)
+            if ok:
+                active_edges = test_edges
+                pos, residuals = solve_global_positions(n, active_edges)
+                pruned = True
+                break
+        if not pruned:
+            break
+
+    mean_res = float(np.mean(residuals))
+    max_res = float(np.max(residuals))
+    med_res = float(np.median(residuals))
+
+    min_x = float(np.min(pos[:, 0]))
+    min_y = float(np.min(pos[:, 1]))
+    pos[:, 0] -= min_x
+    pos[:, 1] -= min_y
+
+    canvas_w = int(math.ceil(np.max(pos[:, 0]) + w))
+    canvas_h = int(math.ceil(np.max(pos[:, 1]) + h))
+
+    emit(74, f"[{sample_name}] 正在亮度均衡与无缝融合 ({canvas_w}×{canvas_h})...")
+    gains = compute_tile_gains(imgs, pos, active_edges)
+    wmap = make_feather_weight(h, w, power=2.0)
+
+    acc = np.zeros((canvas_h, canvas_w, 3), dtype=np.float32)
+    w_acc = np.zeros((canvas_h, canvas_w), dtype=np.float32)
+
+    for idx in range(n):
+        check_cancel()
+        x0 = pos[idx, 0]
+        y0 = pos[idx, 1]
+        xi = int(math.floor(x0))
+        yi = int(math.floor(y0))
+        fx = x0 - xi
+        fy = y0 - yi
+
+        tile = imgs[idx].astype(np.float32)
+        # Release raw tile immediately after converting to float32
+        imgs[idx] = None
+        tile *= gains[idx][None, None, :]
+
+        if fx > 1e-3 or fy > 1e-3:
+            M = np.array([[1.0, 0.0, fx], [0.0, 1.0, fy]], dtype=np.float32)
+            tile_shifted = cv2.warpAffine(tile, M, (w + 1, h + 1), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            w_shifted = cv2.warpAffine(wmap, M, (w + 1, h + 1), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+            th, tw = h + 1, w + 1
+        else:
+            tile_shifted = tile
+            w_shifted = wmap
+            th, tw = h, w
+
+        y_end = min(canvas_h, yi + th)
+        x_end = min(canvas_w, xi + tw)
+        th_c = y_end - yi
+        tw_c = x_end - xi
+
+        w_crop = w_shifted[:th_c, :tw_c]
+        acc[yi:y_end, xi:x_end, :] += tile_shifted[:th_c, :tw_c, :] * w_crop[:, :, None]
+        w_acc[yi:y_end, xi:x_end] += w_crop
+        emit(74 + int(16 * (idx + 1) / n), f"[{sample_name}] 融合画布 ({idx + 1}/{n})")
+
+    del imgs, wmap
+
+    valid = w_acc > 1e-6
+    out = np.zeros((canvas_h, canvas_w, 3), dtype=np.uint8)
+    # In-place normalization per channel to avoid allocating extra float32 canvas
+    for c in range(3):
+        ch_view = acc[:, :, c]
+        ch_view[valid] /= w_acc[valid]
+        np.clip(ch_view, 0, 255, out=ch_view)
+        out[:, :, c] = np.rint(ch_view).astype(np.uint8)
+    del acc, w_acc
+
+    tile_boxes = []
+    for idx in range(n):
+        tile_boxes.append({
+            "name": os.path.basename(files[idx]),
+            "x": float(pos[idx, 0]),
+            "y": float(pos[idx, 1]),
+            "w": float(w),
+            "h": float(h),
+        })
+
+    if crop_black:
+        emit(92, f"[{sample_name}] 正在自动裁切外圈黑边...")
+        x1, y1, x2, y2 = find_largest_inscribed_rect(valid, step=16)
+        if x2 - x1 > 100 and y2 - y1 > 100:
+            out = out[y1:y2, x1:x2]
+            canvas_h, canvas_w = out.shape[:2]
+            for tb in tile_boxes:
+                tb["x"] -= x1
+                tb["y"] -= y1
+    del valid
+
+    os.makedirs(out_dir, exist_ok=True)
+    ext = out_format.lower().lstrip('.')
+    if ext not in ('jpg', 'png', 'tif'):
+        ext = 'jpg'
+
+    emit(95, f"[{sample_name}] 正在保存输出文件...")
+    full_path = os.path.join(out_dir, f"{sample_name}_stitched.{ext}")
+    imwrite_unicode(full_path, out, quality=jpg_quality)
+
+    prev_path = None
+    if save_preview:
+        scale_prev = min(1.0, preview_max_dim / max(canvas_w, canvas_h))
+        prev = cv2.resize(out, (max(1, int(canvas_w * scale_prev)), max(1, int(canvas_h * scale_prev))), interpolation=cv2.INTER_AREA)
+        prev_path = os.path.join(out_dir, f"{sample_name}_preview.jpg")
+        imwrite_unicode(prev_path, prev, quality=90)
+
+    elapsed = time.time() - t0
+    emit(100, f"[{sample_name}] 完成，误差 {mean_res:.2f} px，耗时 {elapsed:.1f} s")
+
+    meta_dict = {
+        "sample": sample_name,
+        "tiles": n,
+        "edges": len(active_edges),
+        "mean_err_px": round(mean_res, 3),
+        "median_err_px": round(med_res, 3),
+        "max_err_px": round(max_res, 3),
+        "canvas_w": canvas_w,
+        "canvas_h": canvas_h,
+        "full_path": full_path,
+        "preview_path": prev_path,
+        "elapsed_s": round(elapsed, 1),
+        "tile_boxes": tile_boxes,
+    }
+    try:
+        meta_path = os.path.join(out_dir, f"{sample_name}_meta.json")
+        with open(meta_path, 'w', encoding='utf-8') as mf:
+            json.dump(meta_dict, mf, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+    return meta_dict
+
+
+# ==================== POST-PROCESSING & EXPORT HELPERS ====================
+
+def apply_image_adjustments(img_bgr, brightness=0, contrast=1.0, sharpness=0.0, sharp_sigma=1.5):
+    """Non-destructive brightness (-50..50), contrast (0.5..2.0), sharpness (0..2.0)."""
+    out = img_bgr
+    if brightness != 0 or abs(contrast - 1.0) > 1e-3:
+        beta = brightness + 128.0 * (1.0 - contrast)
+        out = cv2.convertScaleAbs(out, alpha=contrast, beta=beta)
+    if sharpness > 1e-3:
+        blur = cv2.GaussianBlur(out, (0, 0), max(0.8, float(sharp_sigma)))
+        out = cv2.addWeighted(out, 1.0 + sharpness, blur, -sharpness, 0)
+    return out
+
+
+def get_rotated_bounds(w, h, angle_deg):
+    """
+    Exact output (nw, nh) matching rotate_image_bound for any angle including 0/90/180/270.
+    Shared by preview coordinate mapping and full-res export to guarantee 0px discrepancy.
+    """
+    a_mod = round(angle_deg) % 360
+    if abs(angle_deg - round(angle_deg)) < 1e-3 and a_mod in (0, 90, 180, 270):
+        if a_mod in (0, 180):
+            return int(w), int(h)
+        return int(h), int(w)
+    M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle_deg, 1.0)
+    cos_a = abs(M[0, 0])
+    sin_a = abs(M[0, 1])
+    nw = int(math.ceil(h * sin_a + w * cos_a))
+    nh = int(math.ceil(h * cos_a + w * sin_a))
+    return nw, nh
+
+
+def rotate_image_bound(img_bgr, angle_deg, keep_size=False):
+    """Rotate image by angle_deg (counter-clockwise positive). Clean black fill for borders."""
+    h, w = img_bgr.shape[:2]
+    a_mod = round(angle_deg) % 360
+    if abs(angle_deg - round(angle_deg)) < 1e-3 and a_mod in (0, 90, 180, 270):
+        if a_mod == 0:
+            return img_bgr
+        if a_mod == 90:
+            return cv2.rotate(img_bgr, cv2.ROTATE_90_COUNTERCLOCKWISE)
+        if a_mod == 180:
+            return cv2.rotate(img_bgr, cv2.ROTATE_180)
+        return cv2.rotate(img_bgr, cv2.ROTATE_90_CLOCKWISE)
+
+    cx, cy = w / 2.0, h / 2.0
+    M = cv2.getRotationMatrix2D((cx, cy), angle_deg, 1.0)
+    if not keep_size:
+        nw, nh = get_rotated_bounds(w, h, angle_deg)
+        M[0, 2] += (nw / 2.0) - cx
+        M[1, 2] += (nh / 2.0) - cy
+    else:
+        nw, nh = w, h
+    return cv2.warpAffine(img_bgr, M, (nw, nh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
+
+
+def choose_auto_scale_bar_um(img_width_px, um_per_px):
+    """Pick a standard metallographic scale bar length (~14% of image width)."""
+    target_um = img_width_px * um_per_px * 0.14
+    return min(STANDARD_BAR_UM, key=lambda c: abs(c - target_um))
+
+
+def resolve_scale_bar_um(img_width_px, um_per_px, requested_um=0):
+    """
+    Resolve an accurate physical bar length (um) that fits strictly within [20px, 0.45 * img_width_px].
+    Never silently clamps bar pixel width without updating the physical label.
+    Returns (bar_um, bar_px_float) or (0, 0.0) if invalid.
+    """
+    if um_per_px <= 0 or img_width_px <= 0:
+        return 0, 0.0
+    min_px = 20.0
+    max_px = img_width_px * 0.45
+
+    if requested_um > 0:
+        px = requested_um / um_per_px
+        if min_px <= px <= max_px:
+            return requested_um, px
+
+    # Auto-pick best standard candidate that fits strictly within [min_px, max_px]
+    valid_cands = [c for c in STANDARD_BAR_UM if min_px <= (c / um_per_px) <= max_px]
+    if valid_cands:
+        target_um = requested_um if requested_um > 0 else (img_width_px * um_per_px * 0.14)
+        best = min(valid_cands, key=lambda c: abs(c - target_um))
+        return best, best / um_per_px
+
+    # Fallback: pick nearest standard value even for extreme magnifications, keeping true ratio
+    best = choose_auto_scale_bar_um(img_width_px, um_per_px)
+    return best, best / um_per_px
+
+
+def format_length_um(length_um, ascii_only=False):
+    unit_um = "um" if ascii_only else "μm"
+    if length_um >= 1000.0:
+        val = length_um / 1000.0
+        return f"{val:.2f} mm" if abs(val - round(val)) > 0.01 else f"{int(round(val))} mm"
+    return f"{length_um:.1f} {unit_um}" if length_um < 100 and abs(length_um - round(length_um)) > 0.05 else f"{int(round(length_um))} {unit_um}"
+
+
+def draw_scale_bar_on_bgr(img_bgr, um_per_px, bar_um=0, position="br", style="card"):
+    """
+    Burn an accurate publication-grade metallographic scale bar in-place onto BGR image.
+    position: 'br' | 'bl' | 'tr' | 'tl'
+    style:    'card' (white plate + dark ink) | 'dark' (dark ink + white halo) | 'light' (white ink + dark halo)
+    """
+    if um_per_px <= 0:
+        return img_bgr
+    h, w = img_bgr.shape[:2]
+    resolved_um, bar_px_f = resolve_scale_bar_um(w, um_per_px, bar_um)
+    if resolved_um <= 0 or bar_px_f < 8 or bar_px_f > w * 0.85:
+        return img_bgr
+    bar_px = int(round(bar_px_f))
+
+    margin = max(16, int(min(w, h) * 0.025))
+    bar_h = max(6, int(min(w, h) * 0.006))
+    font_scale = max(0.55, min(w, h) / 1600.0)
+    thickness = max(1, int(round(font_scale * 2.0)))
+
+    label = format_length_um(resolved_um, ascii_only=True)
+    (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
+
+    pad_x = max(12, int(margin * 0.55))
+    pad_y = max(8, int(margin * 0.42))
+    box_w = max(bar_px, tw) + pad_x * 2
+    box_h = th + bar_h + pad_y * 3
+    if box_w > w - 4 or box_h > h - 4:
+        return img_bgr
+
+    if "l" in position:
+        x1 = min(w - box_w, margin)
+    else:
+        x1 = max(0, w - margin - box_w)
+    if "t" in position:
+        y1 = min(h - box_h, margin)
+    else:
+        y1 = max(0, h - margin - box_h)
+    x2 = x1 + box_w
+    y2 = y1 + box_h
+
+    bx1 = x1 + (box_w - bar_px) // 2
+    by2 = y2 - pad_y
+    by1 = by2 - bar_h
+    tx = x1 + (box_w - tw) // 2
+    ty = by1 - pad_y
+
+    if style == "card":
+        roi = img_bgr[y1:y2, x1:x2]
+        plate = np.full_like(roi, (252, 252, 250))
+        cv2.addWeighted(plate, 0.90, roi, 0.10, 0, roi)
+        cv2.rectangle(img_bgr, (x1, y1), (x2 - 1, y2 - 1), (35, 35, 35), max(1, thickness // 2))
+        cv2.rectangle(img_bgr, (bx1, by1), (bx1 + bar_px, by2), (20, 20, 22), -1)
+        cv2.putText(img_bgr, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (20, 20, 22), thickness, cv2.LINE_AA)
+    else:
+        fg = (20, 20, 22) if style == "dark" else (248, 248, 246)
+        halo = (248, 248, 246) if style == "dark" else (20, 20, 22)
+        halo_t = max(2, thickness + 2)
+        cv2.rectangle(img_bgr, (bx1 - 1, by1 - 1), (bx1 + bar_px + 1, by2 + 1), halo, -1)
+        cv2.rectangle(img_bgr, (bx1, by1), (bx1 + bar_px, by2), fg, -1)
+        cv2.putText(img_bgr, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, font_scale, halo, halo_t, cv2.LINE_AA)
+        cv2.putText(img_bgr, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, font_scale, fg, thickness, cv2.LINE_AA)
+    return img_bgr
+
+
+def transform_point_on_rotate(x, y, w, h, delta_deg, dst_size=None):
+    """
+    Transform a point (x, y) from an image of size (w, h) rotated by delta_deg (CCW positive)
+    into a target canvas of size dst_size=(nw, nh) (defaults to get_rotated_bounds(w, h, delta_deg)).
+    Passing the true target bounds from the unrotated base size guarantees 0.0px cumulative drift!
+    """
+    nw, nh = dst_size if dst_size is not None else get_rotated_bounds(w, h, delta_deg)
+    a_mod = round(delta_deg) % 360
+    if abs(delta_deg - round(delta_deg)) < 1e-3 and a_mod in (0, 90, 180, 270) and dst_size is None:
+        if a_mod == 0:
+            return float(x), float(y)
+        if a_mod == 90:
+            return float(y), float(w - x)
+        if a_mod == 180:
+            return float(w - x), float(h - y)
+        return float(h - y), float(x)
+
+    cx, cy = w / 2.0, h / 2.0
+    M = cv2.getRotationMatrix2D((cx, cy), delta_deg, 1.0)
+    M[0, 2] += (nw / 2.0) - cx
+    M[1, 2] += (nh / 2.0) - cy
+    nx = M[0, 0] * x + M[0, 1] * y + M[0, 2]
+    ny = M[1, 0] * x + M[1, 1] * y + M[1, 2]
+    return float(nx), float(ny)
+
+
+def normalize_measurement(m, default_idx=1):
+    """Normalize either a dict or a 4-tuple into {'x1','y1','x2','y2','label'}."""
+    if isinstance(m, dict):
+        return {
+            "x1": float(m["x1"]), "y1": float(m["y1"]),
+            "x2": float(m["x2"]), "y2": float(m["y2"]),
+            "label": str(m.get("label") or f"L{default_idx}"),
+        }
+    x1, y1, x2, y2 = m
+    return {"x1": float(x1), "y1": float(y1), "x2": float(x2), "y2": float(y2), "label": f"L{default_idx}"}
+
+
+def _load_cjk_font(pixel_size):
+    """Load a crisp Windows CJK TrueType font via Pillow for Unicode measurement labels."""
+    from PIL import ImageFont
+    candidates = [
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\msyhbd.ttc",
+        r"C:\Windows\Fonts\simhei.ttf",
+        r"C:\Windows\Fonts\simsun.ttc",
+    ]
+    for fp in candidates:
+        if os.path.isfile(fp):
+            try:
+                return ImageFont.truetype(fp, max(12, int(pixel_size)))
+            except Exception:
+                pass
+    return None
+
+
+def _draw_unicode_label_box(img_bgr, text, mx, my, line_t, font_scale, text_t):
+    """Render a crisp dark-plated label box onto img_bgr in-place, supporting full Chinese Unicode."""
+    h, w = img_bgr.shape[:2]
+    pad = max(6, line_t * 3)
+
+    if not text.isascii():
+        font = _load_cjk_font(int(round(font_scale * 26)))
+        if font is not None:
+            from PIL import ImageDraw
+            dummy = Image.new("RGB", (4, 4))
+            d0 = ImageDraw.Draw(dummy)
+            bbox = d0.textbbox((0, 0), text, font=font)
+            tw = bbox[2] - bbox[0]
+            th = bbox[3] - bbox[1]
+            box_w = tw + pad * 2
+            box_h = th + pad * 2
+            rx1 = max(2, min(max(2, w - box_w - 2), mx - box_w // 2))
+            ry1 = max(2, min(max(2, h - box_h - 2), my - box_h - pad // 2))
+            rx2 = min(w - 1, rx1 + box_w)
+            ry2 = min(h - 1, ry1 + box_h)
+            bw, bh = rx2 - rx1, ry2 - ry1
+            if bw > 4 and bh > 4:
+                patch = Image.new("RGB", (bw, bh), (26, 24, 24))
+                draw = ImageDraw.Draw(patch)
+                draw.rectangle([0, 0, bw - 1, bh - 1], outline=(184, 102, 27), width=max(1, line_t // 2))
+                draw.text((pad - bbox[0], pad - bbox[1]), text, font=font, fill=(245, 242, 236))
+                img_bgr[ry1:ry2, rx1:rx2] = cv2.cvtColor(np.array(patch), cv2.COLOR_RGB2BGR)
+                return
+
+    # Fast ASCII OpenCV path (or fallback if no CJK font installed)
+    safe_text = text if text.isascii() else text.encode("ascii", "ignore").decode("ascii") or "L"
+    (tw, th), _ = cv2.getTextSize(safe_text, cv2.FONT_HERSHEY_SIMPLEX, font_scale, text_t)
+    box_w = tw + pad * 2
+    box_h = th + pad * 2
+    rx1 = max(2, min(max(2, w - box_w - 2), mx - box_w // 2))
+    ry1 = max(2, min(max(2, h - box_h - 2), my - box_h - pad // 2))
+    rx2 = min(w - 1, rx1 + box_w)
+    ry2 = min(h - 1, ry1 + box_h)
+    cv2.rectangle(img_bgr, (rx1, ry1), (rx2, ry2), (24, 24, 26), -1)
+    cv2.rectangle(img_bgr, (rx1, ry1), (rx2, ry2), (27, 102, 184), max(1, line_t // 2))
+    cv2.putText(img_bgr, safe_text, (rx1 + pad, ry2 - pad), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (245, 242, 236), text_t, cv2.LINE_AA)
+
+
+def draw_measurements_on_bgr(img_bgr, measurements, um_per_px=0.0):
+    """Burn measurement lines onto BGR image in-place with Unicode Chinese labels & out-of-bounds filtering."""
+    if not measurements:
+        return img_bgr
+    h, w = img_bgr.shape[:2]
+    line_t = max(2, int(round(min(w, h) / 700.0)))
+    tick_len = max(8, line_t * 5)
+    font_scale = max(0.55, min(w, h) / 1600.0)
+    text_t = max(1, int(round(font_scale * 2.0)))
+
+    for idx, raw_m in enumerate(measurements, 1):
+        m = normalize_measurement(raw_m, idx)
+        x1, y1, x2, y2 = m["x1"], m["y1"], m["x2"], m["y2"]
+        if max(x1, x2) < 0 or min(x1, x2) > w or max(y1, y2) < 0 or min(y1, y2) > h:
+            continue
+
+        p1 = (int(round(x1)), int(round(y1)))
+        p2 = (int(round(x2)), int(round(y2)))
+        dist_px = math.hypot(x2 - x1, y2 - y1)
+        tag = m["label"]
+        use_ascii = tag.isascii()
+        if um_per_px > 0:
+            lbl = f"{tag}: {format_length_um(dist_px * um_per_px, ascii_only=use_ascii)}"
+        else:
+            lbl = f"{tag}: {dist_px:.1f} px"
+
+        cv2.line(img_bgr, p1, p2, (18, 18, 20), line_t + 2, cv2.LINE_AA)
+        cv2.line(img_bgr, p1, p2, (27, 102, 184), line_t, cv2.LINE_AA)
+
+        if dist_px > 1:
+            nx, ny = -(y2 - y1) / dist_px * tick_len, (x2 - x1) / dist_px * tick_len
+            for (px, py) in ((x1, y1), (x2, y2)):
+                a = (int(round(px - nx)), int(round(py - ny)))
+                b = (int(round(px + nx)), int(round(py + ny)))
+                cv2.line(img_bgr, a, b, (18, 18, 20), line_t + 2, cv2.LINE_AA)
+                cv2.line(img_bgr, a, b, (27, 102, 184), line_t, cv2.LINE_AA)
+
+        mx, my = int(round((x1 + x2) / 2.0)), int(round((y1 + y2) / 2.0))
+        _draw_unicode_label_box(img_bgr, lbl, mx, my, line_t, font_scale, text_t)
+
+    return img_bgr
+
+
+def export_processed_fullres(
+    src_path,
+    dst_path,
+    brightness=0,
+    contrast=1.0,
+    sharpness=0.0,
+    rotation_deg=0.0,
+    crop_rect=None,
+    measurements=None,
+    show_scale_bar=False,
+    um_per_px=0.0,
+    scale_bar_um=0,
+    scale_bar_pos="br",
+    scale_bar_style="card",
+    jpg_quality=95,
+):
+    """Apply all non-destructive edits & annotations to full-res image and save efficiently."""
+    img = imread_unicode(src_path)
+    if img is None:
+        raise RuntimeError(f"无法读取原图: {src_path}")
+
+    if abs(rotation_deg) > 1e-3:
+        img = rotate_image_bound(img, rotation_deg)
+
+    # Scale-compensate sharpness sigma so 200MP export visually matches 2400px preview
+    full_max = max(img.shape[:2])
+    sharp_sigma = min(6.0, 1.5 * max(1.0, full_max / 2400.0))
+
+    adj_meas_orig = list(measurements or [])
+    adj_meas = list(adj_meas_orig)
+    if crop_rect is not None:
+        h, w = img.shape[:2]
+        x1, y1, x2, y2 = [int(round(v)) for v in crop_rect]
+        x1, x2 = max(0, min(w, x1)), max(0, min(w, x2))
+        y1, y2 = max(0, min(h, y1)), max(0, min(h, y2))
+        if x2 - x1 > 10 and y2 - y1 > 10:
+            pad = int(math.ceil(sharp_sigma * 3)) + 4
+            px1, py1 = max(0, x1 - pad), max(0, y1 - pad)
+            px2, py2 = min(w, x2 + pad), min(h, y2 + pad)
+            sub = img[py1:py2, px1:px2]
+            del img
+            sub = apply_image_adjustments(sub, brightness=brightness, contrast=contrast, sharpness=sharpness, sharp_sigma=sharp_sigma)
+            img = np.ascontiguousarray(sub[y1 - py1:y2 - py1, x1 - px1:x2 - px1])
+            del sub
+            adj_meas = []
+            for idx_m, raw_m in enumerate(adj_meas_orig, 1):
+                m = normalize_measurement(raw_m, idx_m)
+                m["x1"] -= x1
+                m["y1"] -= y1
+                m["x2"] -= x1
+                m["y2"] -= y1
+                adj_meas.append(m)
+        else:
+            img = apply_image_adjustments(img, brightness=brightness, contrast=contrast, sharpness=sharpness, sharp_sigma=sharp_sigma)
+    else:
+        img = apply_image_adjustments(img, brightness=brightness, contrast=contrast, sharpness=sharpness, sharp_sigma=sharp_sigma)
+
+    if adj_meas:
+        img = draw_measurements_on_bgr(img, adj_meas, um_per_px=um_per_px)
+
+    if show_scale_bar and um_per_px > 0:
+        img = draw_scale_bar_on_bgr(img, um_per_px=um_per_px, bar_um=scale_bar_um, position=scale_bar_pos, style=scale_bar_style)
+
+    imwrite_unicode(dst_path, img, quality=jpg_quality)
+    return img.shape[1], img.shape[0]

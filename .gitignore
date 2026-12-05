@@ -1,0 +1,22 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Build & release artifacts (upload .zip / .exe via GitHub Releases instead)
+release/
+build/
+dist/
+_pyi_tmp/
+*.spec
+
+# Local workspace / tool caches / sample outputs
+.commandcode/
+stitch_frontend/
+stitched/
+.vscode/
+.idea/
+*.log
+.DS_Store
+Thumbs.db
