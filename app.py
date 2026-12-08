@@ -1,15 +1,16 @@
 """
-金相显微拼图工作台 — 原生 PyQt5 双主题 + 金相检视测量完整版
+金相显微拼图工作台 — 原生 PyQt5 三主题（暖奶牛工坊 / 实验室浅色 / 工业暗房）+ 金相检视测量标注完整版
 """
 import os
 import sys
 import json
 import traceback
 from PIL import Image
-from PyQt5.QtCore import Qt, QEvent, QThread, pyqtSignal, QSize
+from PyQt5.QtCore import Qt, QEvent, QThread, pyqtSignal, QSize, QPropertyAnimation, QEasingCurve
+from PyQt5.QtGui import QIcon, QPixmap
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QFrame, QLabel, QPushButton,
-    QLineEdit, QComboBox, QProgressBar, QScrollArea, QFileDialog, QMessageBox,
+    QLineEdit, QComboBox, QSlider, QProgressBar, QScrollArea, QFileDialog, QMessageBox,
     QVBoxLayout, QHBoxLayout, QSizePolicy
 )
 
@@ -18,12 +19,27 @@ from stitch_core import (
 )
 import theme
 from widgets import (
-    make_icon, ToggleSwitch, SegmentedControl,
+    make_icon, CowMascotBadge, ToggleSwitch, SegmentedControl,
     DropZoneWidget, SpecimenRowWidget, OpticalCanvasWidget
 )
 from inspector import InspectorPanel
 
 Image.MAX_IMAGE_PIXELS = None
+
+
+def _find_asset(filename):
+    """Locate bundled asset (app_icon.png / app_icon.ico) in dev or PyInstaller frozen mode."""
+    bases = []
+    if getattr(sys, "frozen", False):
+        if hasattr(sys, "_MEIPASS"):
+            bases.append(sys._MEIPASS)
+        bases.append(os.path.dirname(sys.executable))
+    bases.append(os.path.dirname(os.path.abspath(__file__)))
+    for b in bases:
+        p = os.path.join(b, filename)
+        if os.path.isfile(p):
+            return p
+    return None
 
 
 class StitchWorker(QThread):
@@ -84,8 +100,12 @@ class ExportWorker(QThread):
 
     def run(self):
         try:
+            dst = self.kwargs["dst_path"]
+            if not os.path.splitext(dst)[1]:
+                dst = dst + ".jpg"
+                self.kwargs["dst_path"] = dst
             w, h = export_processed_fullres(**self.kwargs)
-            self.finished_ok.emit(self.kwargs["dst_path"], w, h)
+            self.finished_ok.emit(dst, w, h)
         except Exception as e:
             traceback.print_exc()
             self.failed.emit(str(e))
@@ -108,6 +128,9 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("金相显微拼图工作台")
+        icon_path = _find_asset("app_icon.ico") or _find_asset("app_icon.png")
+        if icon_path:
+            self.setWindowIcon(QIcon(icon_path))
         self.resize(1360, 790)
         self.setMinimumSize(1040, 640)
         self.setAcceptDrops(True)
@@ -120,15 +143,15 @@ class MainWindow(QMainWindow):
         self.worker = None
         self.export_worker = None
         self._is_running = False
-        self._theme_mode = "light"
+        self._theme_mode = "cow"
         self._tool_mode = "pan"
         self._compact_toolbar = False
 
         self._init_ui()
-        # Prevent buttons, toggles & combo boxes from stealing Spacebar keyboard focus (temp-pan stays reliable!)
-        for w in self.findChildren((QPushButton, ToggleSwitch, QComboBox)):
+        # Prevent buttons, toggles, combos & sliders from stealing Spacebar/Arrow keyboard focus
+        for w in self.findChildren((QPushButton, ToggleSwitch, QComboBox, QSlider)):
             w.setFocusPolicy(Qt.NoFocus)
-        self.apply_theme("light")
+        self.apply_theme("cow")
         self._update_toolbar_compactness()
 
     def _init_ui(self):
@@ -153,9 +176,7 @@ class MainWindow(QMainWindow):
         h_lay.setContentsMargins(16, 0, 16, 0)
         h_lay.setSpacing(10)
 
-        self._logo_box = QLabel()
-        self._logo_box.setFixedSize(28, 28)
-        self._logo_box.setAlignment(Qt.AlignCenter)
+        self._logo_box = CowMascotBadge(34)
 
         title_col = QVBoxLayout()
         title_col.setContentsMargins(0, 0, 0, 0)
@@ -168,7 +189,7 @@ class MainWindow(QMainWindow):
         status_line.setSpacing(6)
         self._engine_dot = QLabel()
         self._engine_dot.setFixedSize(6, 6)
-        self._engine_lbl = QLabel("本地引擎就绪")
+        self._engine_lbl = QLabel("就绪")
         status_line.addWidget(self._engine_dot)
         status_line.addWidget(self._engine_lbl)
         status_line.addStretch()
@@ -195,7 +216,7 @@ class MainWindow(QMainWindow):
         imp_row = QHBoxLayout()
         imp_row.setContentsMargins(0, 0, 0, 0)
         imp_row.setSpacing(8)
-        self.btn_add_folder = QPushButton("添加拼图目录")
+        self.btn_add_folder = QPushButton("添加目录")
         self.btn_add_folder.setObjectName("SecondaryBtn")
         self.btn_add_folder.setFixedHeight(28)
         self.btn_add_folder.setIconSize(QSize(14, 14))
@@ -203,7 +224,7 @@ class MainWindow(QMainWindow):
         self.btn_add_folder.setToolTip("选择包含多张显微视野的试样文件夹进行拼接")
         self.btn_add_folder.clicked.connect(self.on_add_folder)
 
-        self.btn_add_images = QPushButton("导入单张图片")
+        self.btn_add_images = QPushButton("导入单图")
         self.btn_add_images.setObjectName("SecondaryBtn")
         self.btn_add_images.setFixedHeight(28)
         self.btn_add_images.setIconSize(QSize(14, 14))
@@ -265,7 +286,7 @@ class MainWindow(QMainWindow):
         out_row = QHBoxLayout()
         out_row.setSpacing(8)
         self.edit_out = QLineEdit()
-        self.edit_out.setPlaceholderText("默认输出到同级 stitched 目录")
+        self.edit_out.setPlaceholderText("默认 stitched 目录")
         self.btn_browse_out = QPushButton("选择")
         self.btn_browse_out.setObjectName("SecondaryBtn")
         self.btn_browse_out.setCursor(Qt.PointingHandCursor)
@@ -277,13 +298,13 @@ class MainWindow(QMainWindow):
 
         self.fmt_control = SegmentedControl([
             ("JPG 95%", "jpg"),
-            ("PNG 无损", "png"),
-            ("TIFF 无损", "tif"),
+            ("PNG", "png"),
+            ("TIFF", "tif"),
         ])
         settings_block.addWidget(self.fmt_control)
 
         t1_row = QHBoxLayout()
-        self._t1_lbl = QLabel("同时生成预览图")
+        self._t1_lbl = QLabel("生成预览图")
         self.sw_preview = ToggleSwitch(checked=True)
         t1_row.addWidget(self._t1_lbl)
         t1_row.addStretch()
@@ -291,7 +312,7 @@ class MainWindow(QMainWindow):
         settings_block.addLayout(t1_row)
 
         t2_row = QHBoxLayout()
-        self._t2_lbl = QLabel("自动裁切外圈黑边")
+        self._t2_lbl = QLabel("裁切黑边")
         self.sw_crop = ToggleSwitch(checked=False)
         t2_row.addWidget(self._t2_lbl)
         t2_row.addStretch()
@@ -501,21 +522,30 @@ class MainWindow(QMainWindow):
         self.canvas.open_tile_requested.connect(self._on_open_tile_file)
 
         self.inspector = InspectorPanel()
+        self.inspector.setMaximumWidth(0)
         self.inspector.setVisible(False)
+        self._inspector_anim = QPropertyAnimation(self.inspector, b"maximumWidth", self)
+        self._inspector_anim.setDuration(220)
+        self._inspector_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._inspector_anim.finished.connect(self._on_inspector_anim_done)
+        self.inspector.activate_tool_requested.connect(self._on_auto_activate_tool)
         self.inspector.scale_bar_changed.connect(self.canvas.set_scale_bar)
         self.inspector.scale_bar_reset_pos_requested.connect(self.canvas.reset_scale_bar_pos)
         self.inspector.adjustments_changed.connect(self.canvas.set_adjustments)
         self.inspector.compare_original_changed.connect(self.canvas.set_compare_original)
         self.inspector.angle_changed.connect(self._on_angle_changed)
         self.inspector.level_guide_changed.connect(self.canvas.set_show_level_guide)
+        self.inspector.measurement_options_changed.connect(self.canvas.set_measurement_options)
         self.inspector.show_measurements_changed.connect(self.canvas.set_show_measurements)
         self.inspector.select_measurement_requested.connect(self.canvas.select_measurement)
+        self.inspector.toggle_measurement_visible_requested.connect(self.canvas.toggle_measurement_visible)
         self.inspector.delete_measurement_requested.connect(self.canvas.delete_measurement)
         self.inspector.rename_measurement_requested.connect(self.canvas.rename_measurement)
         self.inspector.clear_measurements_requested.connect(self.canvas.clear_measurements)
         self.inspector.annotation_options_changed.connect(self.canvas.set_annotation_options)
         self.inspector.show_annotations_changed.connect(self.canvas.set_show_annotations)
         self.inspector.select_annotation_requested.connect(self.canvas.select_annotation)
+        self.inspector.toggle_annotation_visible_requested.connect(self.canvas.toggle_annotation_visible)
         self.inspector.edit_annotation_requested.connect(self.canvas.edit_annotation_text)
         self.inspector.delete_annotation_requested.connect(self.canvas.delete_annotation)
         self.inspector.clear_annotations_requested.connect(self.canvas.clear_annotations)
@@ -627,8 +657,12 @@ class MainWindow(QMainWindow):
             btn.setProperty("active", "true" if m == highlight_mode else "false")
             btn.style().unpolish(btn)
             btn.style().polish(btn)
-        if auto_open_inspector and mode in ("measure", "annotate", "eraser", "straighten", "crop") and not self.inspector.isVisible():
+        if auto_open_inspector and mode in ("measure", "annotate", "eraser", "straighten", "crop") and not self.btn_inspector.isChecked():
             self.btn_inspector.setChecked(True)
+
+    def _on_auto_activate_tool(self, mode):
+        if self.canvas.has_image() and self._tool_mode != mode:
+            self.set_tool_mode(mode, auto_open_inspector=False)
 
     def _on_toggle_grid(self, checked):
         self.btn_toggle_grid.setProperty("active", "true" if checked else "false")
@@ -637,19 +671,36 @@ class MainWindow(QMainWindow):
         self.canvas.set_show_tiles(checked)
 
     def _on_toggle_inspector(self, checked):
-        self.inspector.setVisible(checked)
+        self._inspector_anim.stop()
+        if checked:
+            self.inspector.setVisible(True)
+            self._inspector_anim.setStartValue(self.inspector.maximumWidth())
+            self._inspector_anim.setEndValue(268)
+            self._inspector_anim.start()
+        else:
+            self._inspector_anim.setStartValue(self.inspector.maximumWidth())
+            self._inspector_anim.setEndValue(0)
+            self._inspector_anim.start()
+
+    def _on_inspector_anim_done(self):
+        if not self.btn_inspector.isChecked():
+            self.inspector.setVisible(False)
 
     def _on_measurements_changed(self, meas_list):
         self.inspector.update_measurements(meas_list, selected_idx=self.canvas.selected_measurement())
 
     def _on_measurement_selected(self, idx):
         self.inspector.update_measurements(self.canvas.measurements(), selected_idx=idx)
+        if idx >= 0:
+            self.canvas.set_measurement_options(*self.inspector.measurement_options(), apply_to_selected=False)
 
     def _on_annotations_changed(self, annot_list):
         self.inspector.update_annotations(annot_list, selected_idx=self.canvas.selected_annotation())
 
     def _on_annotation_selected(self, idx):
         self.inspector.update_annotations(self.canvas.annotations(), selected_idx=idx)
+        if idx >= 0:
+            self.canvas.set_annotation_options(*self.inspector.annotation_options(), apply_to_selected=False)
 
     def _on_eraser_changed(self, count):
         self.inspector.update_eraser_count(count)
@@ -743,8 +794,14 @@ class MainWindow(QMainWindow):
         if event.key() == Qt.Key_Escape:
             self.canvas.setFocus()
             if not self.canvas.cancel_active_draw():
-                self.canvas.set_show_level_guide(False)
-                self.set_tool_mode("pan", auto_open_inspector=False)
+                if self.canvas.selected_measurement() >= 0 or self.canvas.selected_annotation() >= 0:
+                    self.canvas.select_measurement(-1)
+                    self.canvas.select_annotation(-1)
+                    self.inspector.update_measurements(self.canvas.measurements(), selected_idx=-1)
+                    self.inspector.update_annotations(self.canvas.annotations(), selected_idx=-1)
+                else:
+                    self.canvas.set_show_level_guide(False)
+                    self.set_tool_mode("pan", auto_open_inspector=False)
             event.accept()
             return
         if event.modifiers() == Qt.ControlModifier and event.key() == Qt.Key_Z and not self._is_text_input_focused():
@@ -784,19 +841,25 @@ class MainWindow(QMainWindow):
 
     # ==================== THEME SWITCHING ====================
     def on_toggle_theme(self):
-        next_mode = "light" if self._theme_mode == "dark" else "dark"
+        order = ["cow", "light", "dark"]
+        idx = order.index(self._theme_mode) if self._theme_mode in order else 0
+        next_mode = order[(idx + 1) % len(order)]
         self.apply_theme(next_mode)
+        self._logo_box.play_wiggle()
 
     def apply_theme(self, mode):
         self._theme_mode = mode
         t = theme.set_theme(mode)
+        is_cow = bool(t.get("is_cow", False))
         self.setStyleSheet(theme.build_stylesheet(t))
         theme.enable_windows_titlebar_theme(self.winId(), dark=t["is_dark"])
 
-        self._logo_box.setPixmap(make_icon("reticle", t["ACCENT_AMBER"], 16).pixmap(16, 16))
-        self._logo_box.setStyleSheet(
-            f"background-color: {t['BG_RAISED']}; border: 1px solid {t['BORDER_BUTTON']}; border-radius: 6px;"
-        )
+        logo_path = _find_asset("app_icon.png") or _find_asset("app_icon.ico")
+        if logo_path:
+            pm = QPixmap(logo_path).scaled(128, 128, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            self._logo_box.set_pixmap(pm)
+        else:
+            self._logo_box.set_pixmap(make_icon("reticle", t["ACCENT_AMBER"], 24).pixmap(24, 24))
         self._engine_dot.setStyleSheet(
             f"background-color: {t['ACCENT_AMBER'] if self._is_running else t['SEMANTIC_OK']}; border-radius: 3px;"
         )
@@ -809,8 +872,9 @@ class MainWindow(QMainWindow):
             f"color: {t['TEXT_SECONDARY']}; font-family: {theme.FONT_MONO}; font-size: 11px;"
         )
 
-        z_bg = t["BG_DEEPEST"] if t["is_dark"] else "#E6E2D8"
-        box_css = f"QFrame {{ background-color: {z_bg}; border: 1px solid {t['BORDER_BUTTON']}; border-radius: 6px; }}"
+        z_bg = t["BG_DEEPEST"] if t["is_dark"] else ("#F3E1C8" if is_cow else "#E6E2D8")
+        z_rad = "10px" if is_cow else "6px"
+        box_css = f"QFrame {{ background-color: {z_bg}; border: 1px solid {t['BORDER_BUTTON']}; border-radius: {z_rad}; }}"
         self._zoom_box.setStyleSheet(box_css)
         self._mode_box.setStyleSheet(box_css)
 
@@ -832,12 +896,15 @@ class MainWindow(QMainWindow):
         self.btn_open_img.setIcon(make_icon("external", ink, 14))
         self.btn_open_dir.setIcon(make_icon("folder_open", ink, 14))
 
-        if t["is_dark"]:
-            self.btn_theme.setIcon(make_icon("sun", t["ACCENT_AMBER"], 16))
-            self.btn_theme.setToolTip("切换到浅色实验室模式")
-        else:
+        if mode == "cow":
+            self.btn_theme.setIcon(make_icon("palette", t["ACCENT_AMBER"], 16))
+            self.btn_theme.setToolTip("当前：暖奶牛工坊 · 点击切回原版浅色实验室模式")
+        elif mode == "light":
             self.btn_theme.setIcon(make_icon("moon", ink, 16))
-            self.btn_theme.setToolTip("切换到深色工业暗房模式")
+            self.btn_theme.setToolTip("当前：原版浅色实验室 · 点击切换到深色工业暗房模式")
+        else:
+            self.btn_theme.setIcon(make_icon("sun", t["ACCENT_AMBER"], 16))
+            self.btn_theme.setToolTip("当前：原版深色工业暗房 · 点击切换到暖奶牛工坊模式")
 
         for lbl, val, accent in self._metric_items:
             lbl.setStyleSheet(f"color: {t['TEXT_MUTED']}; font-size: 11px;")
@@ -884,11 +951,19 @@ class MainWindow(QMainWindow):
             return
         added = 0
         already = 0
+        last_single_idx = -1
         for p in paths:
-            a, dup = self._add_path(p, return_dup=True)
+            a, dup = self._add_path(p, return_dup=True, auto_select=False)
             added += a
             already += dup
-        if added == 0:
+            if a > 0 and self.rows and self.rows[-1].is_single:
+                last_single_idx = len(self.rows) - 1
+        if added > 0:
+            if last_single_idx >= 0:
+                self.on_select_row(last_single_idx)
+            elif self.selected_idx < 0 and self.rows:
+                self.on_select_row(0)
+        elif added == 0:
             if already > 0:
                 QMessageBox.information(self, "已在队列中", "拖入的图片或试样文件夹已经存在于当前队列中。")
             else:
@@ -979,10 +1054,10 @@ class MainWindow(QMainWindow):
             "is_single": True,
         }
         self.results[idx] = res
-        row_w.set_state("done", "单图就绪", f"{cw:,}×{ch:,} · 直接标注", 100)
+        row_w.set_state("done", "单图", f"{cw:,}×{ch:,}", 100)
         return 1, 0
 
-    def _add_path(self, path, return_dup=False):
+    def _add_path(self, path, return_dup=False, auto_select=True):
         existing_keys = {os.path.normcase(os.path.abspath(p)) for p in self.folders}
         added = 0
         dup = 0
@@ -1033,14 +1108,15 @@ class MainWindow(QMainWindow):
                     self.results[idx] = existing
                     err = existing.get("mean_err_px")
                     err_str = f"{err:.2f} px" if err is not None else "已有成图"
-                    row_w.set_state("done", err_str, f"{cnt} 张 · 可直接检视", 100)
+                    row_w.set_state("done", err_str, f"{cnt} 张", 100)
 
         if added > 0:
             self._update_queue_counter()
-            if self.selected_idx < 0 and self.rows:
-                self.on_select_row(0)
-            elif first_new_idx >= 0 and first_new_idx in self.results and self.results[first_new_idx].get("is_single"):
-                self.on_select_row(first_new_idx)
+            if auto_select:
+                if self.selected_idx < 0 and self.rows:
+                    self.on_select_row(0)
+                elif first_new_idx >= 0 and first_new_idx in self.results and self.results[first_new_idx].get("is_single"):
+                    self.on_select_row(first_new_idx)
         return (added, dup) if return_dup else added
 
     def _update_queue_counter(self):
@@ -1076,11 +1152,16 @@ class MainWindow(QMainWindow):
             return
         added = 0
         dup = 0
+        last_single_idx = -1
         for fp in files:
-            a, d = self._add_path(fp, return_dup=True)
+            a, d = self._add_path(fp, return_dup=True, auto_select=False)
             added += a
             dup += d
-        if added == 0 and dup > 0:
+            if a > 0 and self.rows:
+                last_single_idx = len(self.rows) - 1
+        if added > 0 and last_single_idx >= 0:
+            self.on_select_row(last_single_idx)
+        elif added == 0 and dup > 0:
             QMessageBox.information(self, "已在队列中", "所选图片已经存在于当前队列中。")
 
     def on_remove_row(self, idx):
@@ -1135,6 +1216,8 @@ class MainWindow(QMainWindow):
         self.inspector.update_crop(None)
         self.inspector.update_measurements([])
         self.inspector.update_annotations([])
+        self.inspector.set_show_measurements_ui(True)
+        self.inspector.set_show_annotations_ui(True)
         self.inspector.update_eraser_count(0)
         self.inspector.update_scale_bar_custom_pos(None)
         self._set_viewport_tools_enabled(False)
@@ -1273,7 +1356,8 @@ class MainWindow(QMainWindow):
         self._engine_dot.setStyleSheet(
             f"background-color: {t['ACCENT_AMBER'] if running else t['SEMANTIC_OK']}; border-radius: 3px;"
         )
-        self._engine_lbl.setText("正在拼接" if running else "本地引擎就绪")
+        self._engine_lbl.setText("拼接中" if running else "就绪")
+        self._logo_box.set_busy(running)
 
     # ==================== WORKER CALLBACKS ====================
     def on_item_started(self, row):
@@ -1293,7 +1377,7 @@ class MainWindow(QMainWindow):
     def on_item_finished(self, row, res):
         self.results[row] = res
         rw = self.rows[row]
-        rw.set_state("done", f"{res['mean_err_px']:.2f} px", f"{rw.tile_count} 张 · 已完成", 100)
+        rw.set_state("done", f"{res['mean_err_px']:.2f} px", f"{rw.tile_count} 张", 100)
         self._update_queue_counter()
         self.lbl_progress_count.setText(f"{len(self.results)} / {len(self.folders)}")
         if self.selected_idx == row:
@@ -1346,7 +1430,8 @@ class MainWindow(QMainWindow):
             self.inspector.set_show_annotations_ui(True)
         self.canvas.set_show_level_guide(False)
         self.canvas.set_scale_bar(*self.inspector.scale_bar_values())
-        self.canvas.set_annotation_options(*self.inspector.annotation_options())
+        self.canvas.set_measurement_options(*self.inspector.measurement_options(), apply_to_selected=False)
+        self.canvas.set_annotation_options(*self.inspector.annotation_options(), apply_to_selected=False)
         self.canvas.set_eraser_options(*self.inspector.eraser_options())
         self.inspector.update_scale_bar_custom_pos(self.canvas.scale_bar_custom_pos())
         has_img = self.canvas.has_image()
@@ -1427,6 +1512,7 @@ class MainWindow(QMainWindow):
         self.btn_add_images.setEnabled(False)
         self.progress_bar.setRange(0, 0)
         self.lbl_status.setText("正在烘焙导出高清编辑图")
+        self._logo_box.set_busy(True)
 
         self.export_worker = ExportWorker(kwargs)
         self.export_worker.finished_ok.connect(self._on_export_done)
@@ -1434,6 +1520,7 @@ class MainWindow(QMainWindow):
         self.export_worker.start()
 
     def _restore_after_export(self):
+        self._logo_box.set_busy(self._is_stitching())
         self.inspector.btn_export.setText("导出高清编辑图")
         self.inspector.btn_export.setEnabled(self.canvas.has_image())
         self.btn_start.setEnabled(not self._is_stitching())
@@ -1468,6 +1555,8 @@ class MainWindow(QMainWindow):
 
     def on_open_output_dir(self):
         out_dir = self.edit_out.text().strip()
+        if not out_dir and self.selected_idx in self.results:
+            out_dir = os.path.dirname(self.results[self.selected_idx]["full_path"])
         if not out_dir and self.results:
             first = next(iter(self.results.values()))
             out_dir = os.path.dirname(first["full_path"])
@@ -1479,6 +1568,9 @@ def main():
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     app = QApplication(sys.argv)
+    icon_path = _find_asset("app_icon.ico") or _find_asset("app_icon.png")
+    if icon_path:
+        app.setWindowIcon(QIcon(icon_path))
     win = MainWindow()
     win.show()
     sys.exit(app.exec_())

@@ -1,6 +1,6 @@
 """
-Dual-Theme System (Industrial Darkroom / Swiss Lab Light) for Metallography Stitcher.
-High-contrast tactile buttons, neutral warm-graphite ramps, live Windows titlebar sync.
+Triple-Theme System (Warm Cow Workshop / Swiss Lab Light / Industrial Darkroom) for Metallography Stitcher.
+High-contrast tactile buttons, live Windows titlebar sync, and readable native dialogs in all themes.
 """
 import sys
 import ctypes
@@ -88,12 +88,59 @@ LIGHT = {
     "BADGE_BG_RGBA": (250, 249, 246, 235),
 }
 
-current = LIGHT
+COW = {
+    "name": "cow",
+    "is_dark": False,
+    "is_cow": True,
+    "BG_DEEPEST": "#F0DFC9",        # Warm milk-tea optical canvas
+    "BG_SIDEBAR": "#FDF5E8",        # Creamy milk-butter chrome
+    "BG_SURFACE": "#FFFBF4",        # Soft cream cards / drop zone
+    "BG_RAISED": "#FFFDF9",         # Tactile rounded milk button
+    "BG_RAISED_HOVER": "#FBEAD2",
+    "BG_RAISED_PRESS": "#F2D7B4",
+    "BG_ACTIVE_ROW": "#F9E5C9",     # Warm apricot highlight row
+    "BG_CONTROL": "#FFFDF9",        # Segmented active pill
+    "BG_INPUT": "#FFFDF9",
+
+    "BORDER_HAIRLINE": "#EBD6BA",
+    "BORDER_BUTTON": "#DEC09B",     # Caramel outline
+    "BORDER_STRONG": "#C9A173",
+
+    "TEXT_PRIMARY": "#3D2920",      # Deep cocoa brown (from cow coat)
+    "TEXT_SECONDARY": "#745646",    # Warm mocha
+    "TEXT_MUTED": "#A38470",        # Soft latte
+
+    "ACCENT_AMBER": "#DE823B",      # Warm caramel apricot (from cow backdrop)
+    "ACCENT_AMBER_HOVER": "#CE722B",
+    "ACCENT_AMBER_PRESS": "#B75F1D",
+    "ACCENT_BOTTOM": "#A85418",     # Soft tactile bottom lip
+    "BTN_PRIMARY_TEXT": "#FFFDF9",
+
+    "SEMANTIC_OK": "#3D8E65",       # Matcha green
+    "SEMANTIC_ERR": "#D9605A",
+    "DANGER_BG": "#FDECE9",
+    "DANGER_HOVER": "#FAD8D3",
+    "DANGER_BORDER": "#E38B82",
+    "DANGER_TEXT": "#B03B34",
+
+    "GRID_RGBA": (90, 58, 38, 13),
+    "TICK_MINOR_RGBA": (90, 58, 38, 30),
+    "TICK_MAJOR_RGBA": (90, 58, 38, 66),
+    "FRAME_RGBA": (90, 58, 38, 44),
+    "BADGE_BG_RGBA": (255, 251, 244, 240),
+}
+
+current = COW
 
 
 def set_theme(mode):
     global current
-    current = LIGHT if mode == "light" else DARK
+    if mode == "cow":
+        current = COW
+    elif mode == "light":
+        current = LIGHT
+    else:
+        current = DARK
     return current
 
 
@@ -120,6 +167,12 @@ def enable_windows_titlebar_theme(win_id, dark=True):
 
 def build_stylesheet(t=None):
     t = t or current
+    is_cow = bool(t.get("is_cow", False))
+    r_btn = "10px" if is_cow else "6px"
+    r_cta = "11px" if is_cow else "8px"
+    r_tool = "7px" if is_cow else "4px"
+    sec_lip = f"border-bottom: 2px solid {t['BORDER_STRONG']};" if is_cow else ""
+    cta_lip = f"border-bottom: 2px solid {t.get('ACCENT_BOTTOM', t['ACCENT_AMBER_PRESS'])};" if is_cow else ""
     return f"""
     QMainWindow, QWidget {{
         background-color: {t["BG_SIDEBAR"]};
@@ -179,12 +232,12 @@ def build_stylesheet(t=None):
 
     QLabel#BrandTitle {{
         font-size: 15px;
-        font-weight: 600;
+        font-weight: 700;
         color: {t["TEXT_PRIMARY"]};
     }}
     QLabel#SectionLabel {{
         font-size: 12px;
-        font-weight: 500;
+        font-weight: 600;
         color: {t["TEXT_MUTED"]};
     }}
     QLabel#MonoMeta {{
@@ -205,11 +258,11 @@ def build_stylesheet(t=None):
         color: {t["TEXT_SECONDARY"]};
         font-size: 12px;
         padding: 2px 6px;
-        border-radius: 4px;
+        border-radius: {r_tool};
     }}
     QPushButton#GhostBtn:hover {{
         color: {t["TEXT_PRIMARY"]};
-        background-color: {t["BG_RAISED"]};
+        background-color: {t["BG_RAISED_HOVER"]};
     }}
     QPushButton#GhostBtn:disabled {{
         color: {t["TEXT_MUTED"]};
@@ -219,7 +272,8 @@ def build_stylesheet(t=None):
     QPushButton#SecondaryBtn {{
         background-color: {t["BG_RAISED"]};
         border: 1px solid {t["BORDER_BUTTON"]};
-        border-radius: 6px;
+        {sec_lip}
+        border-radius: {r_btn};
         color: {t["TEXT_PRIMARY"]};
         padding: 0px 12px;
         min-height: 32px;
@@ -232,18 +286,20 @@ def build_stylesheet(t=None):
     }}
     QPushButton#SecondaryBtn:pressed {{
         background-color: {t["BG_RAISED_PRESS"]};
+        border-bottom-width: 1px;
     }}
     QPushButton#SecondaryBtn:disabled {{
         color: {t["TEXT_MUTED"]};
         background-color: {t["BG_SURFACE"]};
         border-color: {t["BORDER_HAIRLINE"]};
+        border-bottom-width: 1px;
     }}
 
     /* Stop / Danger Secondary Button (clearly stands out when active) */
     QPushButton#DangerBtn {{
         background-color: {t["DANGER_BG"]};
         border: 1px solid {t["DANGER_BORDER"]};
-        border-radius: 8px;
+        border-radius: {r_cta};
         color: {t["DANGER_TEXT"]};
         font-size: 12px;
         font-weight: 600;
@@ -264,7 +320,7 @@ def build_stylesheet(t=None):
     QPushButton#ToolBtn, QPushButton#Zoom100Btn {{
         background: transparent;
         border: none;
-        border-radius: 4px;
+        border-radius: {r_tool};
         color: {t["TEXT_PRIMARY"]};
         padding: 0px 8px;
         min-height: 28px;
@@ -275,7 +331,7 @@ def build_stylesheet(t=None):
         font-size: 11px;
     }}
     QPushButton#ToolBtn:hover, QPushButton#Zoom100Btn:hover {{
-        background-color: {t["BG_RAISED"]};
+        background-color: {t["BG_RAISED_HOVER"]};
     }}
     QPushButton#ToolBtn:pressed, QPushButton#Zoom100Btn:pressed {{
         background-color: {t["BG_RAISED_PRESS"]};
@@ -284,7 +340,7 @@ def build_stylesheet(t=None):
         background-color: {t["BG_CONTROL"]};
         border: 1px solid {t["BORDER_BUTTON"]};
         color: {t["TEXT_PRIMARY"]};
-        font-weight: 500;
+        font-weight: 600;
     }}
     QPushButton#ToolBtn:disabled, QPushButton#Zoom100Btn:disabled {{
         color: {t["TEXT_MUTED"]};
@@ -295,7 +351,8 @@ def build_stylesheet(t=None):
         background-color: {t["ACCENT_AMBER"]};
         color: {t["BTN_PRIMARY_TEXT"]};
         border: none;
-        border-radius: 8px;
+        {cta_lip}
+        border-radius: {r_cta};
         font-size: 13px;
         font-weight: 600;
         min-height: 36px;
@@ -317,7 +374,8 @@ def build_stylesheet(t=None):
     QPushButton#ThemeBtn {{
         background-color: {t["BG_RAISED"]};
         border: 1px solid {t["BORDER_BUTTON"]};
-        border-radius: 6px;
+        {sec_lip}
+        border-radius: {r_btn};
         min-width: 30px;
         max-width: 30px;
         min-height: 30px;
@@ -331,7 +389,7 @@ def build_stylesheet(t=None):
     QLineEdit {{
         background-color: {t["BG_INPUT"]};
         border: 1px solid {t["BORDER_BUTTON"]};
-        border-radius: 6px;
+        border-radius: {r_btn};
         color: {t["TEXT_PRIMARY"]};
         font-family: {FONT_MONO};
         font-size: 11px;
@@ -345,19 +403,19 @@ def build_stylesheet(t=None):
     QProgressBar#SlimProgress {{
         background-color: {t["BG_DEEPEST"]};
         border: none;
-        border-radius: 2px;
-        max-height: 3px;
-        min-height: 3px;
+        border-radius: 3px;
+        max-height: 4px;
+        min-height: 4px;
     }}
     QProgressBar#SlimProgress::chunk {{
         background-color: {t["ACCENT_AMBER"]};
-        border-radius: 2px;
+        border-radius: 3px;
     }}
 
     QMenu {{
         background-color: {t["BG_RAISED"]};
         border: 1px solid {t["BORDER_BUTTON"]};
-        border-radius: 6px;
+        border-radius: {r_btn};
         padding: 4px;
     }}
     QMenu::item {{
@@ -367,5 +425,28 @@ def build_stylesheet(t=None):
     }}
     QMenu::item:selected {{
         background-color: {t["BG_ACTIVE_ROW"]};
+    }}
+
+    /* Ensure standard QMessageBox / QInputDialog / QDialog controls remain high-contrast in all themes */
+    QDialog QPushButton, QMessageBox QPushButton, QInputDialog QPushButton {{
+        background-color: {t["BG_RAISED"]};
+        border: 1px solid {t["BORDER_BUTTON"]};
+        border-radius: {r_btn};
+        color: {t["TEXT_PRIMARY"]};
+        padding: 4px 14px;
+        min-height: 26px;
+        font-size: 12px;
+    }}
+    QDialog QPushButton:hover, QMessageBox QPushButton:hover, QInputDialog QPushButton:hover {{
+        background-color: {t["BG_RAISED_HOVER"]};
+        border-color: {t["BORDER_STRONG"]};
+    }}
+    QDialog QComboBox, QDialog QDoubleSpinBox {{
+        background-color: {t["BG_INPUT"]};
+        border: 1px solid {t["BORDER_BUTTON"]};
+        border-radius: {r_btn};
+        color: {t["TEXT_PRIMARY"]};
+        padding: 2px 6px;
+        min-height: 24px;
     }}
     """

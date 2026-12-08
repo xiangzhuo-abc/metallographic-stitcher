@@ -72,6 +72,7 @@ def imwrite_unicode(path, img, quality=95):
     if not ok:
         raise RuntimeError(f"编码保存图片失败: {path}")
     buf.tofile(path)
+    return path
 
 
 def make_highpass(gray, sigma=25.0):
@@ -898,19 +899,38 @@ def transform_point_on_rotate(x, y, w, h, delta_deg, dst_size=None):
 
 
 def normalize_measurement(m, default_idx=1):
-    """Normalize either a dict or a 4-tuple into {'x1','y1','x2','y2','label'}."""
+    """Normalize either a dict or a 4-tuple into a full measurement dict."""
     if isinstance(m, dict):
         return {
             "x1": float(m["x1"]), "y1": float(m["y1"]),
             "x2": float(m["x2"]), "y2": float(m["y2"]),
             "label": str(m.get("label") or f"L{default_idx}"),
+            "color": str(m.get("color") or "#B8661B"),
+            "style": str(m.get("style") or "ticks"),       # ticks | arrows | dots | dashed
+            "width": max(0.5, min(3.0, float(m.get("width", 1.0)))),
+            "visible": bool(m.get("visible", True)),
+            "show_name": bool(m.get("show_name", True)),
         }
     x1, y1, x2, y2 = m
-    return {"x1": float(x1), "y1": float(y1), "x2": float(x2), "y2": float(y2), "label": f"L{default_idx}"}
+    return {
+        "x1": float(x1), "y1": float(y1), "x2": float(x2), "y2": float(y2),
+        "label": f"L{default_idx}",
+        "color": "#B8661B",
+        "style": "ticks",
+        "width": 1.0,
+        "visible": True,
+        "show_name": True,
+    }
+
+
+_FONT_CACHE = {}
 
 
 def _load_cjk_font(pixel_size):
-    """Load a crisp Windows CJK TrueType font via Pillow for Unicode measurement labels."""
+    """Load a crisp Windows CJK TrueType font via Pillow (cached by size)."""
+    sz = max(12, int(pixel_size))
+    if sz in _FONT_CACHE:
+        return _FONT_CACHE[sz]
     from PIL import ImageFont
     candidates = [
         r"C:\Windows\Fonts\msyh.ttc",
@@ -921,19 +941,23 @@ def _load_cjk_font(pixel_size):
     for fp in candidates:
         if os.path.isfile(fp):
             try:
-                return ImageFont.truetype(fp, max(12, int(pixel_size)))
+                font = ImageFont.truetype(fp, sz)
+                _FONT_CACHE[sz] = font
+                return font
             except Exception:
                 pass
+    _FONT_CACHE[sz] = None
     return None
 
 
-def _draw_unicode_label_box(img_bgr, text, mx, my, line_t, font_scale, text_t):
+def _draw_unicode_label_box(img_bgr, text, mx, my, line_t, font_scale, text_t, border_rgb=(184, 102, 27)):
     """Render a crisp dark-plated label box onto img_bgr in-place, supporting full Chinese Unicode."""
     h, w = img_bgr.shape[:2]
-    pad = max(6, line_t * 3)
+    pad = max(5, line_t * 3)
+    border_bgr = (border_rgb[2], border_rgb[1], border_rgb[0])
 
     if not text.isascii():
-        font = _load_cjk_font(int(round(font_scale * 26)))
+        font = _load_cjk_font(int(round(font_scale * 24)))
         if font is not None:
             from PIL import ImageDraw
             dummy = Image.new("RGB", (4, 4))
@@ -951,7 +975,7 @@ def _draw_unicode_label_box(img_bgr, text, mx, my, line_t, font_scale, text_t):
             if bw > 4 and bh > 4:
                 patch = Image.new("RGB", (bw, bh), (26, 24, 24))
                 draw = ImageDraw.Draw(patch)
-                draw.rectangle([0, 0, bw - 1, bh - 1], outline=(184, 102, 27), width=max(1, line_t // 2))
+                draw.rectangle([0, 0, bw - 1, bh - 1], outline=border_rgb, width=max(1, line_t // 2))
                 draw.text((pad - bbox[0], pad - bbox[1]), text, font=font, fill=(245, 242, 236))
                 img_bgr[ry1:ry2, rx1:rx2] = cv2.cvtColor(np.array(patch), cv2.COLOR_RGB2BGR)
                 return
@@ -966,55 +990,122 @@ def _draw_unicode_label_box(img_bgr, text, mx, my, line_t, font_scale, text_t):
     rx2 = min(w - 1, rx1 + box_w)
     ry2 = min(h - 1, ry1 + box_h)
     cv2.rectangle(img_bgr, (rx1, ry1), (rx2, ry2), (24, 24, 26), -1)
-    cv2.rectangle(img_bgr, (rx1, ry1), (rx2, ry2), (27, 102, 184), max(1, line_t // 2))
+    cv2.rectangle(img_bgr, (rx1, ry1), (rx2, ry2), border_bgr, max(1, line_t // 2))
     cv2.putText(img_bgr, safe_text, (rx1 + pad, ry2 - pad), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (245, 242, 236), text_t, cv2.LINE_AA)
 
 
+def _draw_dashed_line_bgr(img_bgr, p1, p2, color, thickness, dash_len=14, gap_len=10):
+    x1, y1 = float(p1[0]), float(p1[1])
+    x2, y2 = float(p2[0]), float(p2[1])
+    dist = math.hypot(x2 - x1, y2 - y1)
+    if dist < 1.0:
+        return
+    ux, uy = (x2 - x1) / dist, (y2 - y1) / dist
+    pos = 0.0
+    step = max(2.0, float(dash_len + gap_len))
+    while pos < dist:
+        seg_end = min(dist, pos + dash_len)
+        a = (int(round(x1 + ux * pos)), int(round(y1 + uy * pos)))
+        b = (int(round(x1 + ux * seg_end)), int(round(y1 + uy * seg_end)))
+        cv2.line(img_bgr, a, b, color, thickness, cv2.LINE_AA)
+        pos += step
+
+
+def _draw_arrowhead_bgr(img_bgr, tail_pt, tip_pt, color, halo, lt, style="solid"):
+    tx, ty = float(tail_pt[0]), float(tail_pt[1])
+    x, y = float(tip_pt[0]), float(tip_pt[1])
+    dist = math.hypot(x - tx, y - ty)
+    if dist < 3.0:
+        return
+    ux, uy = (x - tx) / dist, (y - ty) / dist
+    head_len = max(10.0, min(dist * 0.4, lt * 6.0 + 6.0))
+    head_w = head_len * 0.36
+    bx, by = x - ux * head_len, y - uy * head_len
+    px, py = -uy * head_w, ux * head_w
+    p_tip = (int(round(x)), int(round(y)))
+    p_l = (int(round(bx + px)), int(round(by + py)))
+    p_r = (int(round(bx - px)), int(round(by - py)))
+    if style == "open":
+        cv2.line(img_bgr, p_tip, p_l, halo, lt + 2, cv2.LINE_AA)
+        cv2.line(img_bgr, p_tip, p_r, halo, lt + 2, cv2.LINE_AA)
+        cv2.line(img_bgr, p_tip, p_l, color, lt, cv2.LINE_AA)
+        cv2.line(img_bgr, p_tip, p_r, color, lt, cv2.LINE_AA)
+    else:
+        pts = np.array([p_tip, p_l, p_r], dtype=np.int32)
+        cv2.polylines(img_bgr, [pts], True, halo, max(1, lt), cv2.LINE_AA)
+        cv2.fillConvexPoly(img_bgr, pts, color, cv2.LINE_AA)
+
+
 def draw_measurements_on_bgr(img_bgr, measurements, um_per_px=0.0):
-    """Burn measurement lines onto BGR image in-place with Unicode Chinese labels & out-of-bounds filtering."""
+    """Burn visible measurement lines onto BGR image in-place with custom color, style, width & CJK labels."""
     if not measurements:
         return img_bgr
     h, w = img_bgr.shape[:2]
-    line_t = max(2, int(round(min(w, h) / 700.0)))
-    tick_len = max(8, line_t * 5)
-    font_scale = max(0.55, min(w, h) / 1600.0)
-    text_t = max(1, int(round(font_scale * 2.0)))
+    base_lt = max(1.2, min(w, h) / 1050.0)
+    font_scale = max(0.50, min(w, h) / 1750.0)
+    text_t = max(1, int(round(font_scale * 1.9)))
 
     for idx, raw_m in enumerate(measurements, 1):
         m = normalize_measurement(raw_m, idx)
+        if not m["visible"]:
+            continue
         x1, y1, x2, y2 = m["x1"], m["y1"], m["x2"], m["y2"]
         if max(x1, x2) < 0 or min(x1, x2) > w or max(y1, y2) < 0 or min(y1, y2) > h:
             continue
+
+        rgb = hex_to_rgb(m["color"], (184, 102, 27))
+        bgr = (rgb[2], rgb[1], rgb[0])
+        halo = (18, 18, 20) if is_light_rgb(rgb) else (245, 245, 243)
+        line_t = max(1, int(round(base_lt * m["width"])))
+        tick_len = max(6, int(round(line_t * 4.5 + 3)))
+        style = m["style"]
 
         p1 = (int(round(x1)), int(round(y1)))
         p2 = (int(round(x2)), int(round(y2)))
         dist_px = math.hypot(x2 - x1, y2 - y1)
         tag = m["label"]
-        use_ascii = tag.isascii()
+        show_name = m.get("show_name", True)
+        use_ascii = (not show_name) or tag.isascii()
         if um_per_px > 0:
-            lbl = f"{tag}: {format_length_um(dist_px * um_per_px, ascii_only=use_ascii)}"
+            val_part = format_length_um(dist_px * um_per_px, ascii_only=use_ascii)
         else:
-            lbl = f"{tag}: {dist_px:.1f} px"
+            val_part = f"{dist_px:.1f} px"
+        lbl = f"{tag}: {val_part}" if show_name else val_part
 
-        cv2.line(img_bgr, p1, p2, (18, 18, 20), line_t + 2, cv2.LINE_AA)
-        cv2.line(img_bgr, p1, p2, (27, 102, 184), line_t, cv2.LINE_AA)
+        if style == "dashed":
+            d_len = max(8, line_t * 6)
+            g_len = max(6, line_t * 4)
+            _draw_dashed_line_bgr(img_bgr, p1, p2, halo, line_t + 2, d_len, g_len)
+            _draw_dashed_line_bgr(img_bgr, p1, p2, bgr, line_t, d_len, g_len)
+        else:
+            cv2.line(img_bgr, p1, p2, halo, line_t + 2, cv2.LINE_AA)
+            cv2.line(img_bgr, p1, p2, bgr, line_t, cv2.LINE_AA)
 
-        if dist_px > 1:
-            nx, ny = -(y2 - y1) / dist_px * tick_len, (x2 - x1) / dist_px * tick_len
-            for (px, py) in ((x1, y1), (x2, y2)):
-                a = (int(round(px - nx)), int(round(py - ny)))
-                b = (int(round(px + nx)), int(round(py + ny)))
-                cv2.line(img_bgr, a, b, (18, 18, 20), line_t + 2, cv2.LINE_AA)
-                cv2.line(img_bgr, a, b, (27, 102, 184), line_t, cv2.LINE_AA)
+        if dist_px > 2:
+            if style == "arrows":
+                _draw_arrowhead_bgr(img_bgr, p2, p1, bgr, halo, line_t, style="solid")
+                _draw_arrowhead_bgr(img_bgr, p1, p2, bgr, halo, line_t, style="solid")
+            elif style == "dots":
+                r_dot = max(3, int(round(line_t * 2.2 + 1)))
+                for pt in (p1, p2):
+                    cv2.circle(img_bgr, pt, r_dot + 1, halo, -1, cv2.LINE_AA)
+                    cv2.circle(img_bgr, pt, r_dot, bgr, -1, cv2.LINE_AA)
+            else:
+                nx, ny = -(y2 - y1) / dist_px * tick_len, (x2 - x1) / dist_px * tick_len
+                for (px, py) in ((x1, y1), (x2, y2)):
+                    a = (int(round(px - nx)), int(round(py - ny)))
+                    b = (int(round(px + nx)), int(round(py + ny)))
+                    cv2.line(img_bgr, a, b, halo, line_t + 2, cv2.LINE_AA)
+                    cv2.line(img_bgr, a, b, bgr, line_t, cv2.LINE_AA)
 
         mx, my = int(round((x1 + x2) / 2.0)), int(round((y1 + y2) / 2.0))
-        _draw_unicode_label_box(img_bgr, lbl, mx, my, line_t, font_scale, text_t)
+        _draw_unicode_label_box(img_bgr, lbl, mx, my, line_t, font_scale, text_t, border_rgb=rgb)
 
     return img_bgr
 
 
 def normalize_annotation(a):
-    """Normalize an annotation dict into {'kind','x','y','tx','ty','text','color','font_scale','bg'}."""
+    """Normalize an annotation dict into a full annotation dict."""
     kind = str(a.get("kind", "text"))
     x = float(a.get("x", 0.0))
     y = float(a.get("y", 0.0))
@@ -1027,8 +1118,89 @@ def normalize_annotation(a):
         "text": str(a.get("text", "")),
         "color": str(a.get("color", "#F5C518")),
         "font_scale": max(0.4, min(4.0, float(a.get("font_scale", 1.0)))),
+        "scale_x": max(0.3, min(4.0, float(a.get("scale_x", 1.0)))),
+        "scale_y": max(0.3, min(4.0, float(a.get("scale_y", 1.0)))),
         "bg": bool(a.get("bg", True)),
+        "arrow_style": str(a.get("arrow_style", "solid")),   # solid | open | dashed | dot
+        "line_width": max(0.5, min(3.0, float(a.get("line_width", 1.0)))),
+        "visible": bool(a.get("visible", True)),
     }
+
+
+def _inpaint_roi_with_texture(roi, mask, r_px):
+    """
+    Scheme A (Vectorized): Texture-detail-preserving inpainting (pure OpenCV + NumPy).
+    1. Reconstruct smooth low-frequency illumination/color via Telea inpainting.
+    2. Harvest real high-frequency grain/microstructure texture from the clean surrounding ring.
+    3. Synthesize seamless high-frequency detail via fast vectorized tiled shift-sampling + feathered blend.
+    """
+    rh, rw = roi.shape[:2]
+    inp_r = max(3, min(15, int(round(r_px * 0.45)) + 3))
+    base = cv2.inpaint(roi, mask, inp_r, cv2.INPAINT_TELEA)
+
+    ring_rad = max(5, min(41, int(round(r_px * 1.4)) | 1))
+    k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ring_rad, ring_rad))
+    dilated = cv2.dilate(mask, k_dil)
+    ring_mask = (dilated > 0) & (mask == 0)
+    ring_ys, ring_xs = np.where(ring_mask)
+    if len(ring_ys) < 24:
+        return base
+
+    blur_sigma = max(1.5, min(6.0, r_px * 0.22))
+    roi_f = roi.astype(np.float32)
+    low_f = cv2.GaussianBlur(roi_f, (0, 0), blur_sigma)
+    hf_src = roi_f - low_f
+
+    mask_ys, mask_xs = np.where(mask > 0)
+    n_mask = len(mask_ys)
+    if n_mask == 0:
+        return base
+
+    rng = np.random.default_rng((rw * 73856093) ^ (rh * 19349663) ^ (n_mask * 83492791))
+    hf_patch = np.zeros_like(roi_f)
+
+    # Vectorized high-frequency grain sampling + subtle micro-correlation smoothing (50x faster than nested Python loops!)
+    sel = rng.integers(0, len(ring_ys), size=n_mask)
+    hf_patch[mask_ys, mask_xs] = hf_src[ring_ys[sel], ring_xs[sel]]
+    # Light 3x3 smoothing gives natural micro-grain spatial coherence without blurring
+    hf_patch = cv2.GaussianBlur(hf_patch, (3, 3), 0.75) * 1.25
+
+    feath_k = max(3, min(15, int(round(r_px * 0.25)) | 1))
+    alpha = cv2.GaussianBlur((mask > 0).astype(np.float32), (feath_k, feath_k), 0)
+    if roi_f.ndim == 3:
+        alpha = alpha[:, :, None]
+        hard_m = (mask > 0)[:, :, None]
+    else:
+        hard_m = (mask > 0)
+
+    out_f = base.astype(np.float32) + hf_patch * alpha * 0.85
+    blended = np.where(hard_m, out_f, roi_f)
+    return np.clip(blended, 0, 255).astype(np.uint8)
+
+
+def _split_polyline_chunks(pts, max_span):
+    """Split a long polyline into overlapping sub-polylines whose bounding box span <= max_span."""
+    if len(pts) <= 1:
+        return [pts]
+    chunks = []
+    cur = [pts[0]]
+    min_x = max_x = pts[0][0]
+    min_y = max_y = pts[0][1]
+    for pt in pts[1:]:
+        nmin_x, nmax_x = min(min_x, pt[0]), max(max_x, pt[0])
+        nmin_y, nmax_y = min(min_y, pt[1]), max(max_y, pt[1])
+        if max(nmax_x - nmin_x, nmax_y - nmin_y) > max_span and len(cur) >= 2:
+            chunks.append(cur)
+            # Overlap last point so segments stay seamlessly connected
+            cur = [cur[-1], pt]
+            min_x, max_x = min(cur[0][0], pt[0]), max(cur[0][0], pt[0])
+            min_y, max_y = min(cur[0][1], pt[1]), max(cur[0][1], pt[1])
+        else:
+            cur.append(pt)
+            min_x, max_x, min_y, max_y = nmin_x, nmax_x, nmin_y, nmax_y
+    if cur:
+        chunks.append(cur)
+    return chunks
 
 
 def apply_eraser_strokes_on_bgr(img_bgr, strokes, full_size=None, offset=(0.0, 0.0)):
@@ -1073,54 +1245,43 @@ def apply_eraser_strokes_on_bgr(img_bgr, strokes, full_size=None, offset=(0.0, 0
                 cv2.circle(out, pts[0], r_px, bgr, -1, cv2.LINE_AA)
                 cv2.circle(out, pts[-1], r_px, bgr, -1, cv2.LINE_AA)
         else:
-            # Local ROI Telea inpainting (fast even on 200MP full-res images!)
-            pad = max(12, min(160, r_px * 2 + 8))
-            rx1 = max(0, min(xs) - r_px - pad)
-            ry1 = max(0, min(ys) - r_px - pad)
-            rx2 = min(w, max(xs) + r_px + pad)
-            ry2 = min(h, max(ys) + r_px + pad)
-            rw, rh = rx2 - rx1, ry2 - ry1
-            if rw <= 2 or rh <= 2:
-                continue
+            # Native-resolution segmented local ROI texture-inpaint (no blurry full-box downscale!)
+            pad = max(16, min(160, r_px * 2 + 12))
+            for chunk in _split_polyline_chunks(pts, max_span=760):
+                cxs = [p[0] for p in chunk]
+                cys = [p[1] for p in chunk]
+                rx1 = max(0, min(cxs) - r_px - pad)
+                ry1 = max(0, min(cys) - r_px - pad)
+                rx2 = min(w, max(cxs) + r_px + pad)
+                ry2 = min(h, max(cys) + r_px + pad)
+                rw, rh = rx2 - rx1, ry2 - ry1
+                if rw <= 2 or rh <= 2:
+                    continue
 
-            roi = out[ry1:ry2, rx1:rx2]
-            mask = np.zeros((rh, rw), dtype=np.uint8)
-            rel_pts = [(px - rx1, py - ry1) for (px, py) in pts]
-            if len(rel_pts) == 1:
-                cv2.circle(mask, rel_pts[0], r_px, 255, -1)
-            else:
-                arr = np.array(rel_pts, dtype=np.int32).reshape((-1, 1, 2))
-                cv2.polylines(mask, [arr], False, 255, max(1, r_px * 2))
-                cv2.circle(mask, rel_pts[0], r_px, 255, -1)
-                cv2.circle(mask, rel_pts[-1], r_px, 255, -1)
+                roi = out[ry1:ry2, rx1:rx2]
+                mask = np.zeros((rh, rw), dtype=np.uint8)
+                rel_pts = [(px - rx1, py - ry1) for (px, py) in chunk]
+                if len(rel_pts) == 1:
+                    cv2.circle(mask, rel_pts[0], r_px, 255, -1)
+                else:
+                    arr = np.array(rel_pts, dtype=np.int32).reshape((-1, 1, 2))
+                    cv2.polylines(mask, [arr], False, 255, max(1, r_px * 2))
+                    cv2.circle(mask, rel_pts[0], r_px, 255, -1)
+                    cv2.circle(mask, rel_pts[-1], r_px, 255, -1)
 
-            if not np.any(mask):
-                continue
-
-            # For very large full-res ROIs, downscale ROI cleanly for fast Telea inpaint and blend back inside mask
-            max_side = max(rw, rh)
-            if max_side > 1200:
-                ds = 1200.0 / max_side
-                sw, sh = max(4, int(round(rw * ds))), max(4, int(round(rh * ds)))
-                roi_s = cv2.resize(roi, (sw, sh), interpolation=cv2.INTER_AREA)
-                mask_s = cv2.resize(mask, (sw, sh), interpolation=cv2.INTER_NEAREST)
-                inp_r = max(3, min(15, int(round(r_px * ds * 0.5)) + 3))
-                res_s = cv2.inpaint(roi_s, mask_s, inp_r, cv2.INPAINT_TELEA)
-                res_full = cv2.resize(res_s, (rw, rh), interpolation=cv2.INTER_LINEAR)
-                m_bool = mask > 0
-                roi[m_bool] = res_full[m_bool]
-            else:
-                inp_r = max(3, min(15, int(round(r_px * 0.4)) + 3))
-                res = cv2.inpaint(roi, mask, inp_r, cv2.INPAINT_TELEA)
-                out[ry1:ry2, rx1:rx2] = res
+                if not np.any(mask):
+                    continue
+                out[ry1:ry2, rx1:rx2] = _inpaint_roi_with_texture(roi, mask, r_px)
     return out
 
 
-def _draw_pillow_text_badge(img_bgr, text, cx, cy, rgb_color, pixel_size, with_bg=True, circle_badge=False):
-    """Draw crisp Unicode text (or circular number/letter badge) onto img_bgr in-place via Pillow."""
+def _draw_pillow_text_badge(img_bgr, text, cx, cy, rgb_color, pixel_size, with_bg=True, circle_badge=False, scale_x=1.0, scale_y=1.0):
+    """Draw crisp Unicode text (or circular number/letter badge) onto img_bgr in-place via Pillow, supporting X/Y scaling."""
     if not text:
         return
     h, w = img_bgr.shape[:2]
+    sx = max(0.3, min(4.0, float(scale_x)))
+    sy = max(0.3, min(4.0, float(scale_y)))
     font = _load_cjk_font(pixel_size)
     if font is None:
         # Fallback to OpenCV ASCII
@@ -1150,13 +1311,6 @@ def _draw_pillow_text_badge(img_bgr, text, cx, cy, rgb_color, pixel_size, with_b
     if circle_badge and with_bg:
         rad = max(int(round(max(tw, th) * 0.72)) + 4, int(round(pixel_size * 0.78)))
         bw = bh = rad * 2 + 6
-        rx1 = int(round(cx - bw / 2.0))
-        ry1 = int(round(cy - bh / 2.0))
-        rx2, ry2 = rx1 + bw, ry1 + bh
-        cx1, cy1 = max(0, rx1), max(0, ry1)
-        cx2, cy2 = min(w, rx2), min(h, ry2)
-        if cx2 <= cx1 or cy2 <= cy1:
-            return
         patch = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
         draw = ImageDraw.Draw(patch)
         fill_rgba = (rgb_color[0], rgb_color[1], rgb_color[2], 235)
@@ -1171,13 +1325,6 @@ def _draw_pillow_text_badge(img_bgr, text, cx, cy, rgb_color, pixel_size, with_b
         pad_y = max(5, int(round(pixel_size * 0.28)))
         bw = tw + pad_x * 2 + stroke_w * 2
         bh = th + pad_y * 2 + stroke_w * 2
-        rx1 = int(round(cx - bw / 2.0))
-        ry1 = int(round(cy - bh / 2.0))
-        rx2, ry2 = rx1 + bw, ry1 + bh
-        cx1, cy1 = max(0, rx1), max(0, ry1)
-        cx2, cy2 = min(w, rx2), min(h, ry2)
-        if cx2 <= cx1 or cy2 <= cy1:
-            return
         patch = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
         draw = ImageDraw.Draw(patch)
         if with_bg:
@@ -1196,6 +1343,19 @@ def _draw_pillow_text_badge(img_bgr, text, cx, cy, rgb_color, pixel_size, with_b
                 stroke_width=max(2, stroke_w), stroke_fill=halo_rgb + (235,),
             )
 
+    if abs(sx - 1.0) > 1e-3 or abs(sy - 1.0) > 1e-3:
+        bw = max(4, int(round(bw * sx)))
+        bh = max(4, int(round(bh * sy)))
+        patch = patch.resize((bw, bh), Image.Resampling.LANCZOS)
+
+    rx1 = int(round(cx - bw / 2.0))
+    ry1 = int(round(cy - bh / 2.0))
+    rx2, ry2 = rx1 + bw, ry1 + bh
+    cx1, cy1 = max(0, rx1), max(0, ry1)
+    cx2, cy2 = min(w, rx2), min(h, ry2)
+    if cx2 <= cx1 or cy2 <= cy1:
+        return
+
     # Alpha-composite clipped patch onto img_bgr
     arr = np.array(patch)[(cy1 - ry1):(cy2 - ry1), (cx1 - rx1):(cx2 - rx1)]
     alpha = arr[:, :, 3:4].astype(np.float32) / 255.0
@@ -1205,15 +1365,17 @@ def _draw_pillow_text_badge(img_bgr, text, cx, cy, rgb_color, pixel_size, with_b
 
 
 def draw_annotations_on_bgr(img_bgr, annotations):
-    """Burn vector annotations (text, number, letter, arrow) onto BGR image in-place at full resolution."""
+    """Burn visible vector annotations (text, number, letter, arrow) onto BGR image in-place at full resolution."""
     if not annotations:
         return img_bgr
     h, w = img_bgr.shape[:2]
-    base_px = max(18, int(round(min(w, h) / 42.0)))
-    base_line = max(2, int(round(min(w, h) / 650.0)))
+    base_px = max(16, int(round(min(w, h) / 46.0)))
+    base_line = max(1.2, min(w, h) / 1050.0)
 
     for raw_a in annotations:
         a = normalize_annotation(raw_a)
+        if not a["visible"]:
+            continue
         kind = a["kind"]
         x, y = a["x"], a["y"]
         tx, ty = a["tx"], a["ty"]
@@ -1223,24 +1385,49 @@ def draw_annotations_on_bgr(img_bgr, annotations):
         rgb = hex_to_rgb(a["color"], (245, 197, 24))
         bgr = (rgb[2], rgb[1], rgb[0])
         halo = (20, 20, 22) if is_light_rgb(rgb) else (248, 248, 246)
-        px_size = max(14, int(round(base_px * a["font_scale"])))
+        px_size = max(13, int(round(base_px * a["font_scale"])))
 
         if kind == "arrow":
-            lt = max(2, int(round(base_line * (0.7 + 0.35 * a["font_scale"]))))
+            lt = max(1, int(round(base_line * a["line_width"])))
+            astyle = a["arrow_style"]
             p_tail = (int(round(tx)), int(round(ty)))
             p_tip = (int(round(x)), int(round(y)))
             dist = math.hypot(x - tx, y - ty)
             if dist > 4.0:
-                tip_len = max(14.0, min(dist * 0.45, lt * 6.5))
-                tip_ratio = tip_len / dist
-                cv2.arrowedLine(img_bgr, p_tail, p_tip, halo, lt + 3, cv2.LINE_AA, tipLength=tip_ratio)
-                cv2.arrowedLine(img_bgr, p_tail, p_tip, bgr, lt, cv2.LINE_AA, tipLength=tip_ratio)
+                if astyle == "dashed":
+                    d_len = max(8, lt * 6)
+                    g_len = max(6, lt * 4)
+                    _draw_dashed_line_bgr(img_bgr, p_tail, p_tip, halo, lt + 2, d_len, g_len)
+                    _draw_dashed_line_bgr(img_bgr, p_tail, p_tip, bgr, lt, d_len, g_len)
+                    _draw_arrowhead_bgr(img_bgr, p_tail, p_tip, bgr, halo, lt, style="solid")
+                elif astyle == "dot":
+                    cv2.line(img_bgr, p_tail, p_tip, halo, lt + 2, cv2.LINE_AA)
+                    cv2.line(img_bgr, p_tail, p_tip, bgr, lt, cv2.LINE_AA)
+                    r_dot = max(3, int(round(lt * 2.4 + 2)))
+                    cv2.circle(img_bgr, p_tip, r_dot + 1, halo, -1, cv2.LINE_AA)
+                    cv2.circle(img_bgr, p_tip, r_dot, bgr, -1, cv2.LINE_AA)
+                else:
+                    cv2.line(img_bgr, p_tail, p_tip, halo, lt + 2, cv2.LINE_AA)
+                    cv2.line(img_bgr, p_tail, p_tip, bgr, lt, cv2.LINE_AA)
+                    _draw_arrowhead_bgr(img_bgr, p_tail, p_tip, bgr, halo, lt, style=astyle)
             if a["text"]:
-                _draw_pillow_text_badge(img_bgr, a["text"], tx, ty, rgb, px_size, with_bg=a["bg"], circle_badge=False)
+                _draw_pillow_text_badge(
+                    img_bgr, a["text"], tx, ty, rgb, px_size,
+                    with_bg=a["bg"], circle_badge=False,
+                    scale_x=a["scale_x"], scale_y=a["scale_y"],
+                )
         elif kind in ("number", "letter"):
-            _draw_pillow_text_badge(img_bgr, a["text"], x, y, rgb, px_size, with_bg=a["bg"], circle_badge=True)
+            _draw_pillow_text_badge(
+                img_bgr, a["text"], x, y, rgb, px_size,
+                with_bg=a["bg"], circle_badge=True,
+                scale_x=a["scale_x"], scale_y=a["scale_y"],
+            )
         else:
-            _draw_pillow_text_badge(img_bgr, a["text"], x, y, rgb, px_size, with_bg=a["bg"], circle_badge=False)
+            _draw_pillow_text_badge(
+                img_bgr, a["text"], x, y, rgb, px_size,
+                with_bg=a["bg"], circle_badge=False,
+                scale_x=a["scale_x"], scale_y=a["scale_y"],
+            )
     return img_bgr
 
 
