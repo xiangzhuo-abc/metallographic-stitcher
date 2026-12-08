@@ -14,7 +14,7 @@ from PyQt5.QtWidgets import (
 )
 
 from stitch_core import (
-    discover_sample_folders, list_images, stitch_folder, export_processed_fullres
+    IMAGE_EXTS, discover_sample_folders, list_images, stitch_folder, export_processed_fullres
 )
 import theme
 from widgets import (
@@ -191,6 +191,29 @@ class MainWindow(QMainWindow):
         self.drop_zone.clicked.connect(self.on_add_folder)
         self.drop_zone.paths_dropped.connect(self.on_paths_dropped)
         body_lay.addWidget(self.drop_zone)
+
+        imp_row = QHBoxLayout()
+        imp_row.setContentsMargins(0, 0, 0, 0)
+        imp_row.setSpacing(8)
+        self.btn_add_folder = QPushButton("添加拼图目录")
+        self.btn_add_folder.setObjectName("SecondaryBtn")
+        self.btn_add_folder.setFixedHeight(28)
+        self.btn_add_folder.setIconSize(QSize(14, 14))
+        self.btn_add_folder.setCursor(Qt.PointingHandCursor)
+        self.btn_add_folder.setToolTip("选择包含多张显微视野的试样文件夹进行拼接")
+        self.btn_add_folder.clicked.connect(self.on_add_folder)
+
+        self.btn_add_images = QPushButton("导入单张图片")
+        self.btn_add_images.setObjectName("SecondaryBtn")
+        self.btn_add_images.setFixedHeight(28)
+        self.btn_add_images.setIconSize(QSize(14, 14))
+        self.btn_add_images.setCursor(Qt.PointingHandCursor)
+        self.btn_add_images.setToolTip("直接导入已拼好或单视野图片进行比例尺、标注、橡皮擦与导出")
+        self.btn_add_images.clicked.connect(self.on_add_images)
+
+        imp_row.addWidget(self.btn_add_folder, 1)
+        imp_row.addWidget(self.btn_add_images, 1)
+        body_lay.addLayout(imp_row)
 
         # Queue
         queue_block = QVBoxLayout()
@@ -373,10 +396,14 @@ class MainWindow(QMainWindow):
         mb.setContentsMargins(2, 2, 2, 2)
         mb.setSpacing(2)
 
-        self.btn_mode_pan = self._make_tool_btn("平移", "拖拽平移画布（滚轮可随时缩放）")
+        self.btn_mode_pan = self._make_tool_btn("平移", "拖拽平移画布（滚轮可随时缩放，可直接拖动比例尺）")
         self.btn_mode_pan.clicked.connect(lambda: self.set_tool_mode("pan"))
         self.btn_mode_measure = self._make_tool_btn("测距", "在画布上拉线测量距离（支持熔宽/熔深/气孔）")
         self.btn_mode_measure.clicked.connect(lambda: self.set_tool_mode("measure"))
+        self.btn_mode_annotate = self._make_tool_btn("标注", "添加自由文字、数字/字母标号与箭头指示")
+        self.btn_mode_annotate.clicked.connect(lambda: self.set_tool_mode("annotate"))
+        self.btn_mode_eraser = self._make_tool_btn("橡皮擦", "非破坏性智能修补或纯色覆盖擦除（支持 Ctrl+Z 撤销，[ / ] 调画笔）")
+        self.btn_mode_eraser.clicked.connect(lambda: self.set_tool_mode("eraser"))
         self.btn_mode_level = self._make_tool_btn("校直", "沿母材界面拉一条线，自动将整张试样旋平")
         self.btn_mode_level.clicked.connect(lambda: self.set_tool_mode("straighten"))
         self.btn_mode_crop = self._make_tool_btn("框选", "拉框选定焊缝核心区以导出高清裁剪图")
@@ -388,6 +415,8 @@ class MainWindow(QMainWindow):
 
         mb.addWidget(self.btn_mode_pan)
         mb.addWidget(self.btn_mode_measure)
+        mb.addWidget(self.btn_mode_annotate)
+        mb.addWidget(self.btn_mode_eraser)
         mb.addWidget(self.btn_mode_level)
         mb.addWidget(self.btn_mode_crop)
         mb.addWidget(_v_divider(14))
@@ -436,6 +465,8 @@ class MainWindow(QMainWindow):
             (self.btn_fit, "适应"),
             (self.btn_mode_pan, "平移"),
             (self.btn_mode_measure, "测距"),
+            (self.btn_mode_annotate, "标注"),
+            (self.btn_mode_eraser, "橡皮擦"),
             (self.btn_mode_level, "校直"),
             (self.btn_mode_crop, "框选"),
             (self.btn_toggle_grid, "拼缝"),
@@ -460,6 +491,11 @@ class MainWindow(QMainWindow):
         self.canvas.zoom_changed.connect(self._on_canvas_zoom_changed)
         self.canvas.measurements_changed.connect(self._on_measurements_changed)
         self.canvas.measurement_selected.connect(self._on_measurement_selected)
+        self.canvas.annotations_changed.connect(self._on_annotations_changed)
+        self.canvas.annotation_selected.connect(self._on_annotation_selected)
+        self.canvas.eraser_changed.connect(self._on_eraser_changed)
+        self.canvas.eyedropper_picked.connect(self._on_eyedropper_picked)
+        self.canvas.scale_bar_moved.connect(self._on_scale_bar_moved)
         self.canvas.straighten_requested.connect(self._on_straighten_requested)
         self.canvas.crop_changed.connect(self._on_crop_changed)
         self.canvas.open_tile_requested.connect(self._on_open_tile_file)
@@ -467,6 +503,7 @@ class MainWindow(QMainWindow):
         self.inspector = InspectorPanel()
         self.inspector.setVisible(False)
         self.inspector.scale_bar_changed.connect(self.canvas.set_scale_bar)
+        self.inspector.scale_bar_reset_pos_requested.connect(self.canvas.reset_scale_bar_pos)
         self.inspector.adjustments_changed.connect(self.canvas.set_adjustments)
         self.inspector.compare_original_changed.connect(self.canvas.set_compare_original)
         self.inspector.angle_changed.connect(self._on_angle_changed)
@@ -476,6 +513,16 @@ class MainWindow(QMainWindow):
         self.inspector.delete_measurement_requested.connect(self.canvas.delete_measurement)
         self.inspector.rename_measurement_requested.connect(self.canvas.rename_measurement)
         self.inspector.clear_measurements_requested.connect(self.canvas.clear_measurements)
+        self.inspector.annotation_options_changed.connect(self.canvas.set_annotation_options)
+        self.inspector.show_annotations_changed.connect(self.canvas.set_show_annotations)
+        self.inspector.select_annotation_requested.connect(self.canvas.select_annotation)
+        self.inspector.edit_annotation_requested.connect(self.canvas.edit_annotation_text)
+        self.inspector.delete_annotation_requested.connect(self.canvas.delete_annotation)
+        self.inspector.clear_annotations_requested.connect(self.canvas.clear_annotations)
+        self.inspector.eraser_options_changed.connect(self.canvas.set_eraser_options)
+        self.inspector.eraser_eyedropper_requested.connect(lambda: self.set_tool_mode("eyedropper", auto_open_inspector=False))
+        self.inspector.eraser_undo_requested.connect(self.canvas.undo_last_eraser)
+        self.inspector.eraser_clear_requested.connect(self.canvas.clear_eraser_strokes)
         self.inspector.crop_aspect_changed.connect(self.canvas.set_crop_aspect)
         self.inspector.auto_valid_crop_requested.connect(self._on_auto_valid_crop)
         self.inspector.clear_crop_requested.connect(self.canvas.clear_crop)
@@ -536,8 +583,8 @@ class MainWindow(QMainWindow):
     def _update_toolbar_compactness(self):
         """Auto-switch toolbar buttons between icon+text and crisp icon-only when narrow so buttons NEVER squish."""
         right_w = self.width() - 296
-        # Full icon+text toolbar needs ~960px; fold cleanly below 980px so right buttons never clip
-        want_compact = right_w < 980
+        # Full icon+text toolbar with annotate + eraser needs ~1120px; fold cleanly below 1120px
+        want_compact = right_w < 1120
         if want_compact != self._compact_toolbar:
             self._compact_toolbar = want_compact
             for btn, full_text in self._responsive_buttons:
@@ -570,14 +617,17 @@ class MainWindow(QMainWindow):
         mapping = {
             "pan": self.btn_mode_pan,
             "measure": self.btn_mode_measure,
+            "annotate": self.btn_mode_annotate,
+            "eraser": self.btn_mode_eraser,
             "straighten": self.btn_mode_level,
             "crop": self.btn_mode_crop,
         }
+        highlight_mode = "eraser" if mode == "eyedropper" else mode
         for m, btn in mapping.items():
-            btn.setProperty("active", "true" if m == mode else "false")
+            btn.setProperty("active", "true" if m == highlight_mode else "false")
             btn.style().unpolish(btn)
             btn.style().polish(btn)
-        if auto_open_inspector and mode in ("measure", "straighten", "crop") and not self.inspector.isVisible():
+        if auto_open_inspector and mode in ("measure", "annotate", "eraser", "straighten", "crop") and not self.inspector.isVisible():
             self.btn_inspector.setChecked(True)
 
     def _on_toggle_grid(self, checked):
@@ -594,6 +644,22 @@ class MainWindow(QMainWindow):
 
     def _on_measurement_selected(self, idx):
         self.inspector.update_measurements(self.canvas.measurements(), selected_idx=idx)
+
+    def _on_annotations_changed(self, annot_list):
+        self.inspector.update_annotations(annot_list, selected_idx=self.canvas.selected_annotation())
+
+    def _on_annotation_selected(self, idx):
+        self.inspector.update_annotations(self.canvas.annotations(), selected_idx=idx)
+
+    def _on_eraser_changed(self, count):
+        self.inspector.update_eraser_count(count)
+
+    def _on_eyedropper_picked(self, hex_color):
+        self.inspector.set_eraser_picked_color(hex_color)
+        self.set_tool_mode("eraser", auto_open_inspector=False)
+
+    def _on_scale_bar_moved(self, custom_pos):
+        self.inspector.update_scale_bar_custom_pos(custom_pos)
 
     def _on_open_tile_file(self, tile_name):
         if 0 <= self.selected_idx < len(self.folders):
@@ -682,7 +748,7 @@ class MainWindow(QMainWindow):
             event.accept()
             return
         if event.modifiers() == Qt.ControlModifier and event.key() == Qt.Key_Z and not self._is_text_input_focused():
-            if self.canvas.undo_last_measurement():
+            if self.canvas.undo_last_action():
                 event.accept()
                 return
         if not self._is_text_input_focused():
@@ -692,6 +758,14 @@ class MainWindow(QMainWindow):
                 return
             if event.key() == Qt.Key_F and not event.modifiers():
                 self.canvas.fit_to_window()
+                event.accept()
+                return
+            if self._tool_mode == "eraser" and event.key() == Qt.Key_BracketLeft:
+                self.inspector.nudge_eraser_size(-4)
+                event.accept()
+                return
+            if self._tool_mode == "eraser" and event.key() == Qt.Key_BracketRight:
+                self.inspector.nudge_eraser_size(4)
                 event.accept()
                 return
         super().keyPressEvent(event)
@@ -741,12 +815,16 @@ class MainWindow(QMainWindow):
         self._mode_box.setStyleSheet(box_css)
 
         ink = t["TEXT_PRIMARY"]
+        self.btn_add_folder.setIcon(make_icon("folder_plus", ink, 14))
+        self.btn_add_images.setIcon(make_icon("image_plus", ink, 14))
         self.btn_start.setIcon(make_icon("play", t["BTN_PRIMARY_TEXT"], 14))
         self.btn_zoom_out.setIcon(make_icon("zoom_out", ink, 15))
         self.btn_zoom_in.setIcon(make_icon("zoom_in", ink, 15))
         self.btn_fit.setIcon(make_icon("fit", ink, 14))
         self.btn_mode_pan.setIcon(make_icon("hand", ink, 14))
         self.btn_mode_measure.setIcon(make_icon("ruler", ink, 14))
+        self.btn_mode_annotate.setIcon(make_icon("annotate", ink, 14))
+        self.btn_mode_eraser.setIcon(make_icon("eraser", ink, 14))
         self.btn_mode_level.setIcon(make_icon("level", ink, 14))
         self.btn_mode_crop.setIcon(make_icon("crop", ink, 14))
         self.btn_toggle_grid.setIcon(make_icon("grid", ink, 14))
@@ -778,8 +856,8 @@ class MainWindow(QMainWindow):
     def _set_viewport_tools_enabled(self, enabled):
         for btn in (
             self.btn_zoom_out, self.btn_zoom_100, self.btn_zoom_in, self.btn_fit,
-            self.btn_mode_pan, self.btn_mode_measure, self.btn_mode_level,
-            self.btn_mode_crop
+            self.btn_mode_pan, self.btn_mode_measure, self.btn_mode_annotate,
+            self.btn_mode_eraser, self.btn_mode_level, self.btn_mode_crop
         ):
             btn.setEnabled(enabled)
         self._sync_grid_button_state()
@@ -812,9 +890,9 @@ class MainWindow(QMainWindow):
             already += dup
         if added == 0:
             if already > 0:
-                QMessageBox.information(self, "已在队列中", "拖入的试样文件夹已经存在于当前队列中。")
+                QMessageBox.information(self, "已在队列中", "拖入的图片或试样文件夹已经存在于当前队列中。")
             else:
-                QMessageBox.information(self, "未发现试样目录", "拖入的文件夹中没有找到包含 2 张以上图片的试样目录。")
+                QMessageBox.information(self, "未发现可用图片", "拖入的路径中未找到图片文件或试样目录。")
 
     def _try_load_existing_result(self, folder, out_dir):
         """If stitched image (or meta.json) already exists in out_dir, preload it for immediate inspection."""
@@ -864,41 +942,105 @@ class MainWindow(QMainWindow):
                 }
         return None
 
+    def _add_single_image(self, img_path, existing_keys):
+        """Import a single already-stitched or single-field image directly into the inspection workspace."""
+        norm = os.path.normpath(img_path)
+        key = os.path.normcase(os.path.abspath(norm))
+        if key in existing_keys:
+            return 0, 1
+        try:
+            with Image.open(norm) as im:
+                cw, ch = im.size
+        except Exception:
+            return 0, 0
+        existing_keys.add(key)
+        idx = len(self.folders)
+        self.folders.append(norm)
+        sample_name = os.path.splitext(os.path.basename(norm))[0]
+        row_w = SpecimenRowWidget(idx, sample_name, 1, norm, is_single=True)
+        row_w.selected_signal.connect(self.on_select_row)
+        row_w.remove_requested.connect(self.on_remove_row)
+        self.queue_layout.insertWidget(self.queue_layout.count() - 1, row_w)
+        self.rows.append(row_w)
+
+        res = {
+            "sample": sample_name,
+            "tiles": 1,
+            "edges": 0,
+            "mean_err_px": None,
+            "median_err_px": None,
+            "max_err_px": None,
+            "canvas_w": cw,
+            "canvas_h": ch,
+            "full_path": norm,
+            "preview_path": None,
+            "elapsed_s": None,
+            "tile_boxes": [],
+            "is_single": True,
+        }
+        self.results[idx] = res
+        row_w.set_state("done", "单图就绪", f"{cw:,}×{ch:,} · 直接标注", 100)
+        return 1, 0
+
     def _add_path(self, path, return_dup=False):
-        found = discover_sample_folders(path)
         existing_keys = {os.path.normcase(os.path.abspath(p)) for p in self.folders}
         added = 0
         dup = 0
-        for f in found:
-            key = os.path.normcase(os.path.abspath(f))
-            if key in existing_keys:
-                dup += 1
-                continue
-            existing_keys.add(key)
-            idx = len(self.folders)
-            self.folders.append(f)
-            cnt = len(list_images(f))
-            name = os.path.basename(f)
-            row_w = SpecimenRowWidget(idx, name, cnt, f)
-            row_w.selected_signal.connect(self.on_select_row)
-            row_w.stitch_single_requested.connect(self.on_stitch_single)
-            row_w.remove_requested.connect(self.on_remove_row)
-            self.queue_layout.insertWidget(self.queue_layout.count() - 1, row_w)
-            self.rows.append(row_w)
-            added += 1
+        first_new_idx = -1
 
-            check_out = self.edit_out.text().strip() or os.path.join(os.path.dirname(f), "stitched")
-            existing = self._try_load_existing_result(f, check_out)
-            if existing is not None:
-                self.results[idx] = existing
-                err = existing.get("mean_err_px")
-                err_str = f"{err:.2f} px" if err is not None else "已有成图"
-                row_w.set_state("done", err_str, f"{cnt} 张 · 可直接检视", 100)
+        if os.path.isfile(path):
+            ext = os.path.splitext(path)[1].lower()
+            if ext in IMAGE_EXTS:
+                a, d = self._add_single_image(path, existing_keys)
+                if a:
+                    first_new_idx = len(self.folders) - 1
+                added += a
+                dup += d
+        elif os.path.isdir(path):
+            found = discover_sample_folders(path)
+            if not found:
+                # Folder with exactly 1 image: import that image directly in single-image mode!
+                direct_imgs = list_images(path)
+                if len(direct_imgs) == 1:
+                    a, d = self._add_single_image(direct_imgs[0], existing_keys)
+                    if a:
+                        first_new_idx = len(self.folders) - 1
+                    added += a
+                    dup += d
+            for f in found:
+                key = os.path.normcase(os.path.abspath(f))
+                if key in existing_keys:
+                    dup += 1
+                    continue
+                existing_keys.add(key)
+                idx = len(self.folders)
+                if first_new_idx < 0:
+                    first_new_idx = idx
+                self.folders.append(f)
+                cnt = len(list_images(f))
+                name = os.path.basename(f)
+                row_w = SpecimenRowWidget(idx, name, cnt, f, is_single=False)
+                row_w.selected_signal.connect(self.on_select_row)
+                row_w.stitch_single_requested.connect(self.on_stitch_single)
+                row_w.remove_requested.connect(self.on_remove_row)
+                self.queue_layout.insertWidget(self.queue_layout.count() - 1, row_w)
+                self.rows.append(row_w)
+                added += 1
+
+                check_out = self.edit_out.text().strip() or os.path.join(os.path.dirname(f), "stitched")
+                existing = self._try_load_existing_result(f, check_out)
+                if existing is not None:
+                    self.results[idx] = existing
+                    err = existing.get("mean_err_px")
+                    err_str = f"{err:.2f} px" if err is not None else "已有成图"
+                    row_w.set_state("done", err_str, f"{cnt} 张 · 可直接检视", 100)
 
         if added > 0:
             self._update_queue_counter()
             if self.selected_idx < 0 and self.rows:
                 self.on_select_row(0)
+            elif first_new_idx >= 0 and first_new_idx in self.results and self.results[first_new_idx].get("is_single"):
+                self.on_select_row(first_new_idx)
         return (added, dup) if return_dup else added
 
     def _update_queue_counter(self):
@@ -921,7 +1063,25 @@ class MainWindow(QMainWindow):
                 if dup > 0:
                     QMessageBox.information(self, "已在队列中", "所选试样文件夹已经存在于当前队列中。")
                 else:
-                    QMessageBox.information(self, "未发现试样目录", "所选目录（及其一级子目录）中未找到包含 2 张以上图片的试样文件夹。")
+                    QMessageBox.information(self, "未发现可用图片", "所选目录中未找到图片文件或试样文件夹。")
+
+    def on_add_images(self):
+        if self._is_busy():
+            return
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "选择单张或多张图片直接导入标注", "",
+            "图像文件 (*.jpg *.jpeg *.png *.bmp *.tif *.tiff);;所有文件 (*.*)"
+        )
+        if not files:
+            return
+        added = 0
+        dup = 0
+        for fp in files:
+            a, d = self._add_path(fp, return_dup=True)
+            added += a
+            dup += d
+        if added == 0 and dup > 0:
+            QMessageBox.information(self, "已在队列中", "所选图片已经存在于当前队列中。")
 
     def on_remove_row(self, idx):
         if self._is_busy():
@@ -974,6 +1134,9 @@ class MainWindow(QMainWindow):
         self.inspector.update_angle(0.0)
         self.inspector.update_crop(None)
         self.inspector.update_measurements([])
+        self.inspector.update_annotations([])
+        self.inspector.update_eraser_count(0)
+        self.inspector.update_scale_bar_custom_pos(None)
         self._set_viewport_tools_enabled(False)
         self.btn_open_img.setEnabled(False)
         self.btn_open_dir.setEnabled(bool(self.results))
@@ -1013,6 +1176,9 @@ class MainWindow(QMainWindow):
             self.inspector.update_angle(0.0)
             self.inspector.update_crop(None)
             self.inspector.update_measurements([])
+            self.inspector.update_annotations([])
+            self.inspector.update_eraser_count(0)
+            self.inspector.update_scale_bar_custom_pos(None)
             self._set_viewport_tools_enabled(False)
             self.btn_open_img.setEnabled(False)
             for _, val in (self._m_res, self._m_edges, self._m_mean, self._m_max, self._m_time):
@@ -1020,6 +1186,8 @@ class MainWindow(QMainWindow):
 
     def on_stitch_single(self, idx):
         if self._is_busy() or not (0 <= idx < len(self.folders)):
+            return
+        if self.rows[idx].is_single:
             return
         key = self._folder_key(idx)
         if key:
@@ -1033,22 +1201,33 @@ class MainWindow(QMainWindow):
         if self._is_busy():
             return
         if not self.folders:
-            QMessageBox.warning(self, "队列为空", "请先拖入或添加至少一个试样文件夹。")
+            QMessageBox.warning(self, "队列为空", "请先拖入或添加试样文件夹，或导入单张图片。")
             return
 
-        # Skip already-completed samples by default; only stitch pending/failed ones
-        pending_tasks = [(i, self.folders[i]) for i in range(len(self.folders)) if i not in self.results]
+        # Skip single-image items and already-completed samples by default
+        multi_indices = [i for i in range(len(self.folders)) if not self.rows[i].is_single]
+        if not multi_indices:
+            QMessageBox.information(
+                self, "单图无需拼接",
+                "当前队列均为直接导入的单张图片，无需执行拼接。\n请点击右侧「检视面板」直接添加比例尺、文字/标号标注、橡皮擦修补并导出高清图。"
+            )
+            return
+
+        pending_tasks = [(i, self.folders[i]) for i in multi_indices if i not in self.results]
         if not pending_tasks:
             ret = QMessageBox.question(
                 self, "队列均已完成",
-                "当前队列中的全部试样均已有拼接结果。\n是否要全部重新拼接？\n（如只需重拼某一组，可在左侧右键该试样选择「重新拼接此试样」）",
+                "当前队列中的全部多图试样均已有拼接结果。\n是否要全部重新拼接？\n（如只需重拼某一组，可在左侧右键该试样选择「重新拼接此试样」）",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No
             )
             if ret != QMessageBox.Yes:
                 return
-            self.results.clear()
-            self.edit_states.clear()
-            pending_tasks = [(i, self.folders[i]) for i in range(len(self.folders))]
+            for i in multi_indices:
+                self.results.pop(i, None)
+                k = self._folder_key(i)
+                if k:
+                    self.edit_states.pop(k, None)
+            pending_tasks = [(i, self.folders[i]) for i in multi_indices]
 
         for idx, _ in pending_tasks:
             rw = self.rows[idx]
@@ -1083,6 +1262,8 @@ class MainWindow(QMainWindow):
         self.btn_start.setEnabled(not running)
         self.btn_stop.setEnabled(running)
         self.drop_zone.setEnabled(not running)
+        self.btn_add_folder.setEnabled(not running)
+        self.btn_add_images.setEnabled(not running)
         self.btn_clear.setEnabled(not running and len(self.folders) > 0)
         self.fmt_control.setEnabled(not running)
         self.sw_preview.setEnabled(not running)
@@ -1156,13 +1337,18 @@ class MainWindow(QMainWindow):
             self.inspector.update_angle(saved_state.get("rotation_deg", 0.0))
             self.inspector.update_crop(saved_state.get("crop_rect", None))
             self.inspector.set_show_measurements_ui(saved_state.get("show_measurements", True))
+            self.inspector.set_show_annotations_ui(saved_state.get("show_annotations", True))
         else:
             self.inspector.reset_adjustments(emit=False)
             self.inspector.update_angle(0.0)
             self.inspector.update_crop(None)
             self.inspector.set_show_measurements_ui(True)
+            self.inspector.set_show_annotations_ui(True)
         self.canvas.set_show_level_guide(False)
         self.canvas.set_scale_bar(*self.inspector.scale_bar_values())
+        self.canvas.set_annotation_options(*self.inspector.annotation_options())
+        self.canvas.set_eraser_options(*self.inspector.eraser_options())
+        self.inspector.update_scale_bar_custom_pos(self.canvas.scale_bar_custom_pos())
         has_img = self.canvas.has_image()
         self._set_viewport_tools_enabled(has_img)
         self.btn_open_img.setEnabled(bool(full_p and os.path.isfile(full_p)))
@@ -1210,7 +1396,7 @@ class MainWindow(QMainWindow):
             return
 
         b, c, s = self.inspector.adjustment_values()
-        show_sb, um_px, bar_um, bar_pos, bar_style = self.inspector.scale_bar_values()
+        show_sb, um_px, bar_um, bar_pos, bar_style, bar_color = self.inspector.scale_bar_values()
         kwargs = {
             "src_path": src_path,
             "dst_path": dst_path,
@@ -1225,6 +1411,10 @@ class MainWindow(QMainWindow):
             "scale_bar_um": bar_um,
             "scale_bar_pos": bar_pos,
             "scale_bar_style": bar_style,
+            "scale_bar_color": bar_color,
+            "scale_bar_custom_pos": self.canvas.scale_bar_custom_pos(),
+            "eraser_strokes": self.canvas.eraser_strokes(),
+            "annotations": self.canvas.annotations() if self.canvas.show_annotations() else [],
             "jpg_quality": 95,
         }
 
@@ -1233,6 +1423,8 @@ class MainWindow(QMainWindow):
         self.btn_start.setEnabled(False)
         self.btn_clear.setEnabled(False)
         self.drop_zone.setEnabled(False)
+        self.btn_add_folder.setEnabled(False)
+        self.btn_add_images.setEnabled(False)
         self.progress_bar.setRange(0, 0)
         self.lbl_status.setText("正在烘焙导出高清编辑图")
 
@@ -1247,6 +1439,8 @@ class MainWindow(QMainWindow):
         self.btn_start.setEnabled(not self._is_stitching())
         self.btn_clear.setEnabled(len(self.folders) > 0 and not self._is_stitching())
         self.drop_zone.setEnabled(not self._is_stitching())
+        self.btn_add_folder.setEnabled(not self._is_stitching())
+        self.btn_add_images.setEnabled(not self._is_stitching())
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
 

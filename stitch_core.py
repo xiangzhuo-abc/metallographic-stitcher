@@ -750,11 +750,46 @@ def format_length_um(length_um, ascii_only=False):
     return f"{length_um:.1f} {unit_um}" if length_um < 100 and abs(length_um - round(length_um)) > 0.05 else f"{int(round(length_um))} {unit_um}"
 
 
-def draw_scale_bar_on_bgr(img_bgr, um_per_px, bar_um=0, position="br", style="card"):
+def hex_to_rgb(hex_color, default=(20, 20, 22)):
+    """Parse '#RRGGBB' into (R, G, B) tuple."""
+    if not isinstance(hex_color, str):
+        return default
+    s = hex_color.strip().lstrip("#")
+    if len(s) == 3:
+        s = "".join(c * 2 for c in s)
+    if len(s) != 6:
+        return default
+    try:
+        return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+    except ValueError:
+        return default
+
+
+def hex_to_bgr(hex_color, default=(22, 20, 20)):
+    r, g, b = hex_to_rgb(hex_color, (default[2], default[1], default[0]))
+    return (b, g, r)
+
+
+def is_light_rgb(rgb):
+    r, g, b = rgb
+    return (0.299 * r + 0.587 * g + 0.114 * b) > 145.0
+
+
+def draw_scale_bar_on_bgr(
+    img_bgr,
+    um_per_px,
+    bar_um=0,
+    position="br",
+    style="card",
+    color=None,
+    custom_pos=None,
+):
     """
     Burn an accurate publication-grade metallographic scale bar in-place onto BGR image.
-    position: 'br' | 'bl' | 'tr' | 'tl'
-    style:    'card' (white plate + dark ink) | 'dark' (dark ink + white halo) | 'light' (white ink + dark halo)
+    position:   'br' | 'bl' | 'tr' | 'tl' (used when custom_pos is None)
+    style:      'card' (plate + ink) | 'dark' | 'light' | 'nobg' (ink + auto-contrast halo)
+    color:      optional '#RRGGBB' hex ink color (overrides default black/white ink)
+    custom_pos: optional (rx, ry) normalized top-left anchor in [0, 1] relative to (w - box_w, h - box_h)
     """
     if um_per_px <= 0:
         return img_bgr
@@ -779,14 +814,22 @@ def draw_scale_bar_on_bgr(img_bgr, um_per_px, bar_um=0, position="br", style="ca
     if box_w > w - 4 or box_h > h - 4:
         return img_bgr
 
-    if "l" in position:
-        x1 = min(w - box_w, margin)
+    if custom_pos is not None and len(custom_pos) == 2:
+        rx = max(0.0, min(1.0, float(custom_pos[0])))
+        ry = max(0.0, min(1.0, float(custom_pos[1])))
+        x1 = int(round(rx * max(0, w - box_w)))
+        y1 = int(round(ry * max(0, h - box_h)))
     else:
-        x1 = max(0, w - margin - box_w)
-    if "t" in position:
-        y1 = min(h - box_h, margin)
-    else:
-        y1 = max(0, h - margin - box_h)
+        if "l" in position:
+            x1 = min(w - box_w, margin)
+        else:
+            x1 = max(0, w - margin - box_w)
+        if "t" in position:
+            y1 = min(h - box_h, margin)
+        else:
+            y1 = max(0, h - margin - box_h)
+    x1 = max(0, min(w - box_w, x1))
+    y1 = max(0, min(h - box_h, y1))
     x2 = x1 + box_w
     y2 = y1 + box_h
 
@@ -796,21 +839,35 @@ def draw_scale_bar_on_bgr(img_bgr, um_per_px, bar_um=0, position="br", style="ca
     tx = x1 + (box_w - tw) // 2
     ty = by1 - pad_y
 
+    if color:
+        fg_rgb = hex_to_rgb(color)
+        fg_bgr = (fg_rgb[2], fg_rgb[1], fg_rgb[0])
+        fg_is_light = is_light_rgb(fg_rgb)
+    else:
+        if style == "light":
+            fg_bgr = (248, 248, 246)
+            fg_is_light = True
+        else:
+            fg_bgr = (20, 20, 22)
+            fg_is_light = False
+
     if style == "card":
         roi = img_bgr[y1:y2, x1:x2]
-        plate = np.full_like(roi, (252, 252, 250))
+        # Use dark plate automatically if ink is very light (e.g. white/yellow), otherwise crisp lab-white plate
+        plate_bgr = (24, 24, 28) if fg_is_light else (252, 252, 250)
+        border_bgr = (210, 210, 215) if fg_is_light else (35, 35, 35)
+        plate = np.full_like(roi, plate_bgr)
         cv2.addWeighted(plate, 0.90, roi, 0.10, 0, roi)
-        cv2.rectangle(img_bgr, (x1, y1), (x2 - 1, y2 - 1), (35, 35, 35), max(1, thickness // 2))
-        cv2.rectangle(img_bgr, (bx1, by1), (bx1 + bar_px, by2), (20, 20, 22), -1)
-        cv2.putText(img_bgr, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (20, 20, 22), thickness, cv2.LINE_AA)
+        cv2.rectangle(img_bgr, (x1, y1), (x2 - 1, y2 - 1), border_bgr, max(1, thickness // 2))
+        cv2.rectangle(img_bgr, (bx1, by1), (bx1 + bar_px, by2), fg_bgr, -1)
+        cv2.putText(img_bgr, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, font_scale, fg_bgr, thickness, cv2.LINE_AA)
     else:
-        fg = (20, 20, 22) if style == "dark" else (248, 248, 246)
-        halo = (248, 248, 246) if style == "dark" else (20, 20, 22)
+        halo = (20, 20, 22) if fg_is_light else (248, 248, 246)
         halo_t = max(2, thickness + 2)
         cv2.rectangle(img_bgr, (bx1 - 1, by1 - 1), (bx1 + bar_px + 1, by2 + 1), halo, -1)
-        cv2.rectangle(img_bgr, (bx1, by1), (bx1 + bar_px, by2), fg, -1)
+        cv2.rectangle(img_bgr, (bx1, by1), (bx1 + bar_px, by2), fg_bgr, -1)
         cv2.putText(img_bgr, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, font_scale, halo, halo_t, cv2.LINE_AA)
-        cv2.putText(img_bgr, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, font_scale, fg, thickness, cv2.LINE_AA)
+        cv2.putText(img_bgr, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, font_scale, fg_bgr, thickness, cv2.LINE_AA)
     return img_bgr
 
 
@@ -956,6 +1013,237 @@ def draw_measurements_on_bgr(img_bgr, measurements, um_per_px=0.0):
     return img_bgr
 
 
+def normalize_annotation(a):
+    """Normalize an annotation dict into {'kind','x','y','tx','ty','text','color','font_scale','bg'}."""
+    kind = str(a.get("kind", "text"))
+    x = float(a.get("x", 0.0))
+    y = float(a.get("y", 0.0))
+    return {
+        "kind": kind,
+        "x": x,
+        "y": y,
+        "tx": float(a.get("tx", x)),
+        "ty": float(a.get("ty", y)),
+        "text": str(a.get("text", "")),
+        "color": str(a.get("color", "#F5C518")),
+        "font_scale": max(0.4, min(4.0, float(a.get("font_scale", 1.0)))),
+        "bg": bool(a.get("bg", True)),
+    }
+
+
+def apply_eraser_strokes_on_bgr(img_bgr, strokes, full_size=None, offset=(0.0, 0.0)):
+    """
+    Apply non-destructive eraser strokes onto img_bgr (returns a modified copy if strokes exist).
+    Each stroke: {'mode': 'inpaint'|'color', 'radius': float_full_px, 'color': '#RRGGBB', 'points': [(fx, fy), ...]}
+    full_size: (full_w, full_h) when img_bgr is a downscaled preview; None for 1:1 full-res.
+    offset: (ox, oy) crop offset in full-res coords to subtract from stroke points.
+    """
+    if not strokes:
+        return img_bgr
+    out = img_bgr.copy()
+    h, w = out.shape[:2]
+    ox, oy = float(offset[0]), float(offset[1])
+    if full_size is not None and full_size[0] > 0 and full_size[1] > 0:
+        sx = w / float(full_size[0])
+        sy = h / float(full_size[1])
+        sr = (sx + sy) * 0.5
+    else:
+        sx = sy = sr = 1.0
+
+    for st in strokes:
+        pts_raw = st.get("points") or []
+        if not pts_raw:
+            continue
+        mode = str(st.get("mode", "inpaint"))
+        r_px = max(1, int(round(float(st.get("radius", 30.0)) * sr)))
+        pts = [(int(round((px - ox) * sx)), int(round((py - oy) * sy))) for (px, py) in pts_raw]
+
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        if max(xs) + r_px < 0 or min(xs) - r_px >= w or max(ys) + r_px < 0 or min(ys) - r_px >= h:
+            continue
+
+        if mode == "color":
+            bgr = hex_to_bgr(st.get("color", "#FFFFFF"), (255, 255, 255))
+            if len(pts) == 1:
+                cv2.circle(out, pts[0], r_px, bgr, -1, cv2.LINE_AA)
+            else:
+                arr = np.array(pts, dtype=np.int32).reshape((-1, 1, 2))
+                cv2.polylines(out, [arr], False, bgr, max(1, r_px * 2), cv2.LINE_AA)
+                cv2.circle(out, pts[0], r_px, bgr, -1, cv2.LINE_AA)
+                cv2.circle(out, pts[-1], r_px, bgr, -1, cv2.LINE_AA)
+        else:
+            # Local ROI Telea inpainting (fast even on 200MP full-res images!)
+            pad = max(12, min(160, r_px * 2 + 8))
+            rx1 = max(0, min(xs) - r_px - pad)
+            ry1 = max(0, min(ys) - r_px - pad)
+            rx2 = min(w, max(xs) + r_px + pad)
+            ry2 = min(h, max(ys) + r_px + pad)
+            rw, rh = rx2 - rx1, ry2 - ry1
+            if rw <= 2 or rh <= 2:
+                continue
+
+            roi = out[ry1:ry2, rx1:rx2]
+            mask = np.zeros((rh, rw), dtype=np.uint8)
+            rel_pts = [(px - rx1, py - ry1) for (px, py) in pts]
+            if len(rel_pts) == 1:
+                cv2.circle(mask, rel_pts[0], r_px, 255, -1)
+            else:
+                arr = np.array(rel_pts, dtype=np.int32).reshape((-1, 1, 2))
+                cv2.polylines(mask, [arr], False, 255, max(1, r_px * 2))
+                cv2.circle(mask, rel_pts[0], r_px, 255, -1)
+                cv2.circle(mask, rel_pts[-1], r_px, 255, -1)
+
+            if not np.any(mask):
+                continue
+
+            # For very large full-res ROIs, downscale ROI cleanly for fast Telea inpaint and blend back inside mask
+            max_side = max(rw, rh)
+            if max_side > 1200:
+                ds = 1200.0 / max_side
+                sw, sh = max(4, int(round(rw * ds))), max(4, int(round(rh * ds)))
+                roi_s = cv2.resize(roi, (sw, sh), interpolation=cv2.INTER_AREA)
+                mask_s = cv2.resize(mask, (sw, sh), interpolation=cv2.INTER_NEAREST)
+                inp_r = max(3, min(15, int(round(r_px * ds * 0.5)) + 3))
+                res_s = cv2.inpaint(roi_s, mask_s, inp_r, cv2.INPAINT_TELEA)
+                res_full = cv2.resize(res_s, (rw, rh), interpolation=cv2.INTER_LINEAR)
+                m_bool = mask > 0
+                roi[m_bool] = res_full[m_bool]
+            else:
+                inp_r = max(3, min(15, int(round(r_px * 0.4)) + 3))
+                res = cv2.inpaint(roi, mask, inp_r, cv2.INPAINT_TELEA)
+                out[ry1:ry2, rx1:rx2] = res
+    return out
+
+
+def _draw_pillow_text_badge(img_bgr, text, cx, cy, rgb_color, pixel_size, with_bg=True, circle_badge=False):
+    """Draw crisp Unicode text (or circular number/letter badge) onto img_bgr in-place via Pillow."""
+    if not text:
+        return
+    h, w = img_bgr.shape[:2]
+    font = _load_cjk_font(pixel_size)
+    if font is None:
+        # Fallback to OpenCV ASCII
+        safe = text if text.isascii() else text.encode("ascii", "ignore").decode("ascii") or "?"
+        fs = max(0.5, pixel_size / 26.0)
+        thk = max(1, int(round(fs * 2.0)))
+        (tw, th), _ = cv2.getTextSize(safe, cv2.FONT_HERSHEY_SIMPLEX, fs, thk)
+        bgr = (rgb_color[2], rgb_color[1], rgb_color[0])
+        halo = (20, 20, 22) if is_light_rgb(rgb_color) else (248, 248, 246)
+        tx = max(2, min(w - tw - 2, int(round(cx - tw / 2.0))))
+        ty = max(th + 2, min(h - 2, int(round(cy + th / 2.0))))
+        cv2.putText(img_bgr, safe, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, fs, halo, thk + 2, cv2.LINE_AA)
+        cv2.putText(img_bgr, safe, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, fs, bgr, thk, cv2.LINE_AA)
+        return
+
+    from PIL import ImageDraw
+    dummy = Image.new("RGBA", (4, 4), (0, 0, 0, 0))
+    d0 = ImageDraw.Draw(dummy)
+    bbox = d0.textbbox((0, 0), text, font=font)
+    tw = max(1, bbox[2] - bbox[0])
+    th = max(1, bbox[3] - bbox[1])
+
+    light_fg = is_light_rgb(rgb_color)
+    stroke_w = max(1, int(round(pixel_size / 14.0)))
+    halo_rgb = (20, 20, 22) if light_fg else (248, 248, 246)
+
+    if circle_badge and with_bg:
+        rad = max(int(round(max(tw, th) * 0.72)) + 4, int(round(pixel_size * 0.78)))
+        bw = bh = rad * 2 + 6
+        rx1 = int(round(cx - bw / 2.0))
+        ry1 = int(round(cy - bh / 2.0))
+        rx2, ry2 = rx1 + bw, ry1 + bh
+        cx1, cy1 = max(0, rx1), max(0, ry1)
+        cx2, cy2 = min(w, rx2), min(h, ry2)
+        if cx2 <= cx1 or cy2 <= cy1:
+            return
+        patch = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(patch)
+        fill_rgba = (rgb_color[0], rgb_color[1], rgb_color[2], 235)
+        border_rgba = (halo_rgb[0], halo_rgb[1], halo_rgb[2], 240)
+        text_rgb = (20, 20, 22) if light_fg else (250, 250, 248)
+        draw.ellipse([2, 2, bw - 3, bh - 3], fill=fill_rgba, outline=border_rgba, width=max(2, stroke_w))
+        tx = (bw - tw) / 2.0 - bbox[0]
+        ty = (bh - th) / 2.0 - bbox[1]
+        draw.text((tx, ty), text, font=font, fill=text_rgb + (255,))
+    else:
+        pad_x = max(8, int(round(pixel_size * 0.42)))
+        pad_y = max(5, int(round(pixel_size * 0.28)))
+        bw = tw + pad_x * 2 + stroke_w * 2
+        bh = th + pad_y * 2 + stroke_w * 2
+        rx1 = int(round(cx - bw / 2.0))
+        ry1 = int(round(cy - bh / 2.0))
+        rx2, ry2 = rx1 + bw, ry1 + bh
+        cx1, cy1 = max(0, rx1), max(0, ry1)
+        cx2, cy2 = min(w, rx2), min(h, ry2)
+        if cx2 <= cx1 or cy2 <= cy1:
+            return
+        patch = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(patch)
+        if with_bg:
+            bg_rgba = (22, 22, 26, 212) if light_fg else (250, 250, 248, 222)
+            bd_rgba = (rgb_color[0], rgb_color[1], rgb_color[2], 235)
+            r_corner = max(4, int(round(pixel_size * 0.22)))
+            draw.rounded_rectangle([1, 1, bw - 2, bh - 2], radius=r_corner, fill=bg_rgba, outline=bd_rgba, width=max(1, stroke_w))
+            tx = pad_x + stroke_w - bbox[0]
+            ty = pad_y + stroke_w - bbox[1]
+            draw.text((tx, ty), text, font=font, fill=rgb_color + (255,))
+        else:
+            tx = pad_x + stroke_w - bbox[0]
+            ty = pad_y + stroke_w - bbox[1]
+            draw.text(
+                (tx, ty), text, font=font, fill=rgb_color + (255,),
+                stroke_width=max(2, stroke_w), stroke_fill=halo_rgb + (235,),
+            )
+
+    # Alpha-composite clipped patch onto img_bgr
+    arr = np.array(patch)[(cy1 - ry1):(cy2 - ry1), (cx1 - rx1):(cx2 - rx1)]
+    alpha = arr[:, :, 3:4].astype(np.float32) / 255.0
+    fg_bgr = arr[:, :, [2, 1, 0]].astype(np.float32)
+    roi = img_bgr[cy1:cy2, cx1:cx2].astype(np.float32)
+    img_bgr[cy1:cy2, cx1:cx2] = np.clip(fg_bgr * alpha + roi * (1.0 - alpha), 0, 255).astype(np.uint8)
+
+
+def draw_annotations_on_bgr(img_bgr, annotations):
+    """Burn vector annotations (text, number, letter, arrow) onto BGR image in-place at full resolution."""
+    if not annotations:
+        return img_bgr
+    h, w = img_bgr.shape[:2]
+    base_px = max(18, int(round(min(w, h) / 42.0)))
+    base_line = max(2, int(round(min(w, h) / 650.0)))
+
+    for raw_a in annotations:
+        a = normalize_annotation(raw_a)
+        kind = a["kind"]
+        x, y = a["x"], a["y"]
+        tx, ty = a["tx"], a["ty"]
+        if max(x, tx) < -200 or min(x, tx) > w + 200 or max(y, ty) < -200 or min(y, ty) > h + 200:
+            continue
+
+        rgb = hex_to_rgb(a["color"], (245, 197, 24))
+        bgr = (rgb[2], rgb[1], rgb[0])
+        halo = (20, 20, 22) if is_light_rgb(rgb) else (248, 248, 246)
+        px_size = max(14, int(round(base_px * a["font_scale"])))
+
+        if kind == "arrow":
+            lt = max(2, int(round(base_line * (0.7 + 0.35 * a["font_scale"]))))
+            p_tail = (int(round(tx)), int(round(ty)))
+            p_tip = (int(round(x)), int(round(y)))
+            dist = math.hypot(x - tx, y - ty)
+            if dist > 4.0:
+                tip_len = max(14.0, min(dist * 0.45, lt * 6.5))
+                tip_ratio = tip_len / dist
+                cv2.arrowedLine(img_bgr, p_tail, p_tip, halo, lt + 3, cv2.LINE_AA, tipLength=tip_ratio)
+                cv2.arrowedLine(img_bgr, p_tail, p_tip, bgr, lt, cv2.LINE_AA, tipLength=tip_ratio)
+            if a["text"]:
+                _draw_pillow_text_badge(img_bgr, a["text"], tx, ty, rgb, px_size, with_bg=a["bg"], circle_badge=False)
+        elif kind in ("number", "letter"):
+            _draw_pillow_text_badge(img_bgr, a["text"], x, y, rgb, px_size, with_bg=a["bg"], circle_badge=True)
+        else:
+            _draw_pillow_text_badge(img_bgr, a["text"], x, y, rgb, px_size, with_bg=a["bg"], circle_badge=False)
+    return img_bgr
+
+
 def export_processed_fullres(
     src_path,
     dst_path,
@@ -970,9 +1258,13 @@ def export_processed_fullres(
     scale_bar_um=0,
     scale_bar_pos="br",
     scale_bar_style="card",
+    scale_bar_color=None,
+    scale_bar_custom_pos=None,
+    eraser_strokes=None,
+    annotations=None,
     jpg_quality=95,
 ):
-    """Apply all non-destructive edits & annotations to full-res image and save efficiently."""
+    """Apply all non-destructive edits, eraser strokes & annotations to full-res image and save efficiently."""
     img = imread_unicode(src_path)
     if img is None:
         raise RuntimeError(f"无法读取原图: {src_path}")
@@ -986,6 +1278,10 @@ def export_processed_fullres(
 
     adj_meas_orig = list(measurements or [])
     adj_meas = list(adj_meas_orig)
+    adj_annots_orig = list(annotations or [])
+    adj_annots = [normalize_annotation(a) for a in adj_annots_orig]
+    strokes = list(eraser_strokes or [])
+
     if crop_rect is not None:
         h, w = img.shape[:2]
         x1, y1, x2, y2 = [int(round(v)) for v in crop_rect]
@@ -997,6 +1293,8 @@ def export_processed_fullres(
             px2, py2 = min(w, x2 + pad), min(h, y2 + pad)
             sub = img[py1:py2, px1:px2]
             del img
+            if strokes:
+                sub = apply_eraser_strokes_on_bgr(sub, strokes, full_size=None, offset=(px1, py1))
             sub = apply_image_adjustments(sub, brightness=brightness, contrast=contrast, sharpness=sharpness, sharp_sigma=sharp_sigma)
             img = np.ascontiguousarray(sub[y1 - py1:y2 - py1, x1 - px1:x2 - px1])
             del sub
@@ -1008,16 +1306,39 @@ def export_processed_fullres(
                 m["x2"] -= x1
                 m["y2"] -= y1
                 adj_meas.append(m)
+            adj_annots = []
+            for raw_a in adj_annots_orig:
+                a = normalize_annotation(raw_a)
+                a["x"] -= x1
+                a["y"] -= y1
+                a["tx"] -= x1
+                a["ty"] -= y1
+                adj_annots.append(a)
         else:
+            if strokes:
+                img = apply_eraser_strokes_on_bgr(img, strokes, full_size=None)
             img = apply_image_adjustments(img, brightness=brightness, contrast=contrast, sharpness=sharpness, sharp_sigma=sharp_sigma)
     else:
+        if strokes:
+            img = apply_eraser_strokes_on_bgr(img, strokes, full_size=None)
         img = apply_image_adjustments(img, brightness=brightness, contrast=contrast, sharpness=sharpness, sharp_sigma=sharp_sigma)
 
     if adj_meas:
         img = draw_measurements_on_bgr(img, adj_meas, um_per_px=um_per_px)
 
+    if adj_annots:
+        img = draw_annotations_on_bgr(img, adj_annots)
+
     if show_scale_bar and um_per_px > 0:
-        img = draw_scale_bar_on_bgr(img, um_per_px=um_per_px, bar_um=scale_bar_um, position=scale_bar_pos, style=scale_bar_style)
+        img = draw_scale_bar_on_bgr(
+            img,
+            um_per_px=um_per_px,
+            bar_um=scale_bar_um,
+            position=scale_bar_pos,
+            style=scale_bar_style,
+            color=scale_bar_color,
+            custom_pos=scale_bar_custom_pos,
+        )
 
     imwrite_unicode(dst_path, img, quality=jpg_quality)
     return img.shape[1], img.shape[0]

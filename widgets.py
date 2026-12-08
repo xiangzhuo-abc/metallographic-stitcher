@@ -15,14 +15,15 @@ from PyQt5.QtGui import (
 )
 from PyQt5.QtWidgets import (
     QApplication, QWidget, QFrame, QLabel, QPushButton, QAbstractButton,
-    QVBoxLayout, QHBoxLayout, QMenu, QSizePolicy
+    QVBoxLayout, QHBoxLayout, QMenu, QSizePolicy, QInputDialog
 )
 
 import theme
 from stitch_core import (
     imread_unicode, apply_image_adjustments, rotate_image_bound,
     get_rotated_bounds, resolve_scale_bar_um, format_length_um,
-    transform_point_on_rotate, normalize_measurement, find_largest_inscribed_rect
+    transform_point_on_rotate, normalize_measurement, find_largest_inscribed_rect,
+    hex_to_rgb, is_light_rgb, apply_eraser_strokes_on_bgr, normalize_annotation
 )
 
 
@@ -178,6 +179,39 @@ def make_icon(name, color=None, size=16):
         p.drawPath(path)
         p.drawLine(QPointF(11.8, 3.2), QPointF(12.2, 6.4))
         p.drawLine(QPointF(11.8, 3.2), QPointF(8.8, 4.4))
+    elif name == "annotate":
+        # Clean typographic 'A' + pointer corner
+        p.drawLine(QPointF(3.5, 13.0), QPointF(7.2, 3.0))
+        p.drawLine(QPointF(7.2, 3.0), QPointF(10.9, 13.0))
+        p.drawLine(QPointF(4.8, 9.6), QPointF(9.6, 9.6))
+        p.drawLine(QPointF(11.5, 4.0), QPointF(14.0, 4.0))
+        p.drawLine(QPointF(12.75, 2.75), QPointF(12.75, 5.25))
+    elif name == "eraser":
+        # Precision angled eraser block + baseline
+        poly = QPolygonF([
+            QPointF(4.8, 12.5),
+            QPointF(2.2, 9.9),
+            QPointF(8.8, 3.3),
+            QPointF(13.2, 7.7),
+            QPointF(8.4, 12.5),
+        ])
+        p.drawPolygon(poly)
+        p.drawLine(QPointF(5.6, 6.5), QPointF(10.0, 10.9))
+        p.drawLine(QPointF(8.2, 12.5), QPointF(13.8, 12.5))
+    elif name == "image_plus":
+        p.drawRoundedRect(QRectF(2.2, 3.0, 11.6, 10.0), 1.5, 1.5)
+        p.drawEllipse(QPointF(5.5, 6.2), 1.1, 1.1)
+        p.drawLine(QPointF(3.2, 11.5), QPointF(7.0, 8.2))
+        p.drawLine(QPointF(7.0, 8.2), QPointF(9.6, 10.5))
+        p.drawLine(QPointF(9.0, 9.9), QPointF(11.2, 7.8))
+        p.drawLine(QPointF(11.2, 7.8), QPointF(13.0, 10.2))
+    elif name == "eyedropper":
+        p.drawLine(QPointF(3.0, 13.0), QPointF(5.2, 12.2))
+        p.drawLine(QPointF(5.2, 12.2), QPointF(11.2, 6.2))
+        p.drawLine(QPointF(9.8, 4.8), QPointF(3.8, 10.8))
+        p.drawLine(QPointF(3.8, 10.8), QPointF(3.0, 13.0))
+        p.drawLine(QPointF(8.8, 3.8), QPointF(12.2, 7.2))
+        p.drawLine(QPointF(10.5, 3.5), QPointF(12.5, 5.5))
 
     p.end()
     return QIcon(pm)
@@ -325,8 +359,8 @@ class DropZoneWidget(QFrame):
         self._icon_lbl = QLabel()
         self._icon_lbl.setStyleSheet("background: transparent; border: none;")
 
-        self._title_lbl = QLabel("拖入试样目录，或点击添加")
-        self._sub_lbl = QLabel("支持单个试样文件夹或批量总目录")
+        self._title_lbl = QLabel("拖入试样目录或单张图片")
+        self._sub_lbl = QLabel("支持批量拼图目录，或直接拖入单图进行标注")
         self._sub_lbl.setAlignment(Qt.AlignCenter)
 
         top_row.addWidget(self._icon_lbl)
@@ -398,16 +432,17 @@ class SpecimenRowWidget(QFrame):
     stitch_single_requested = pyqtSignal(int)
     remove_requested = pyqtSignal(int)
 
-    def __init__(self, row_idx, name, tile_count, folder_path, parent=None):
+    def __init__(self, row_idx, name, tile_count, folder_path, is_single=False, parent=None):
         super().__init__(parent)
         self.row_idx = row_idx
         self.name = name
         self.tile_count = tile_count
         self.folder_path = folder_path
+        self.is_single = bool(is_single)
         self.state = "pending"
         self.progress_pct = 0
-        self.status_text = "待拼接"
-        self.meta_text = f"{tile_count} 张"
+        self.status_text = "单图就绪" if self.is_single else "待拼接"
+        self.meta_text = "单张图片 · 可直接检视" if self.is_single else f"{tile_count} 张"
         self._selected = False
         self._hovered = False
 
@@ -493,11 +528,13 @@ class SpecimenRowWidget(QFrame):
 
     def contextMenuEvent(self, event):
         menu = QMenu(self)
-        label_stitch = "重新拼接此试样" if self.state == "done" else "仅拼接此试样"
-        act_stitch = menu.addAction(label_stitch)
+        act_stitch = None
+        if not self.is_single:
+            label_stitch = "重新拼接此试样" if self.state == "done" else "仅拼接此试样"
+            act_stitch = menu.addAction(label_stitch)
         act_remove = menu.addAction("从队列移除")
         chosen = menu.exec_(event.globalPos())
-        if chosen == act_stitch:
+        if act_stitch is not None and chosen == act_stitch:
             self.stitch_single_requested.emit(self.row_idx)
         elif chosen == act_remove:
             self.remove_requested.emit(self.row_idx)
@@ -561,20 +598,36 @@ def _dist_point_to_seg(px, py, x1, y1, x2, y2):
     return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
 
 
+def _index_to_letters(n):
+    """Convert 1-based index to Excel-style uppercase letters: 1->A, 26->Z, 27->AA."""
+    out = []
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        out.append(chr(ord("A") + rem))
+    return "".join(reversed(out)) or "A"
+
+
 class OpticalCanvasWidget(QWidget):
     """
     Pure QPainter optical inspection stage supporting:
     - Pan/Zoom (wheel around cursor, drag, Spacebar temp-pan, double-click fit)
     - Measure mode (click-to-click OR drag, Shift 45-deg snap, endpoint/segment drag editing, show/hide, right-click delete)
-    - Straighten mode (auto horizontal/vertical snap, live guide crosshair, preserves measurements on rotation)
+    - Annotate mode (free text, auto-increment number/letter badges, arrows with drag & double-click edit)
+    - Non-destructive Eraser mode (local Telea inpaint repair OR solid/eyedropper color brush, undoable)
+    - Straighten mode (auto horizontal/vertical snap, live guide crosshair, preserves measurements/annotations/eraser on rotation)
     - Crop mode (8 resize handles + drag-inside move)
     - Tile seam overlay (hover/click highlight single tile, cycle overlapping tiles, right-click open original)
     - Live non-destructive Brightness / Contrast / Sharpness + press-and-hold compare original
-    - Publication-grade Scale Bar overlay (synced with crop ROI)
+    - Publication-grade Scale Bar overlay (draggable to any position + custom colors, synced with crop ROI)
     """
     zoom_changed = pyqtSignal(float, bool)
     measurements_changed = pyqtSignal(list)        # list of normalized dicts
     measurement_selected = pyqtSignal(int)         # selected measurement index (-1 if none)
+    annotations_changed = pyqtSignal(list)         # list of normalized annotation dicts
+    annotation_selected = pyqtSignal(int)          # selected annotation index (-1 if none)
+    eraser_changed = pyqtSignal(int)               # stroke count
+    eyedropper_picked = pyqtSignal(str)            # '#RRGGBB'
+    scale_bar_moved = pyqtSignal(object)           # (rx, ry) or None
     straighten_requested = pyqtSignal(float)       # delta angle in degrees
     crop_changed = pyqtSignal(object)              # (x1, y1, x2, y2) or None
     open_tile_requested = pyqtSignal(str)          # tile filename
@@ -587,6 +640,7 @@ class OpticalCanvasWidget(QWidget):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
         self._base_bgr = None
+        self._display_bgr = None
         self._pixmap = None
         self._base_full_size = None
         self._full_size = None
@@ -594,7 +648,7 @@ class OpticalCanvasWidget(QWidget):
         self._fit_mode = True
         self._zoom = 1.0
         self._pan = QPointF(0.0, 0.0)
-        self._mode = "pan"          # pan | measure | straighten | crop
+        self._mode = "pan"          # pan | measure | annotate | eraser | eyedropper | straighten | crop
         self._temp_pan = False      # Spacebar temporary pan
 
         # Non-destructive image parameters
@@ -616,11 +670,35 @@ class OpticalCanvasWidget(QWidget):
         self._scale_bar_um = 0
         self._scale_bar_pos = "br"
         self._scale_bar_style = "card"
+        self._scale_bar_color = "#141416"
+        self._scale_bar_custom_pos = None          # (rx, ry) in [0, 1] or None
+        self._scale_bar_widget_rect = QRectF()
+        self._scale_bar_target_rect = QRectF()
+        self._hover_scale_bar = False
+        self._drag_scale_bar = None                # (offset_x, offset_y) in widget px
 
         self._measurements = []        # list[dict]
         self._show_measurements = True
         self._selected_meas_idx = -1
         self._meas_counter = 0
+
+        self._annotations = []         # list[dict]
+        self._show_annotations = True
+        self._selected_annot_idx = -1
+        self._annot_kind = "text"      # text | number | letter | arrow
+        self._annot_color = "#F5C518"
+        self._annot_font_scale = 1.0
+        self._annot_bg = True
+        self._annot_num_counter = 0
+        self._annot_letter_counter = 0
+
+        self._eraser_strokes = []      # list[dict]
+        self._eraser_submode = "inpaint"  # inpaint | color
+        self._eraser_size_level = 22      # 4..120 (relative to short edge)
+        self._eraser_color = "#FFFFFF"
+        self._active_eraser_pts = None    # list[(fx, fy)] while dragging
+
+        self._undo_stack = []          # list['measure'|'annot'|'eraser']
 
         self._crop_rect = None         # (x1, y1, x2, y2) or None
         self._crop_aspect = 0.0
@@ -633,8 +711,10 @@ class OpticalCanvasWidget(QWidget):
         self._draw_curr_full = None
         self._click_start_full = None  # For 2-click measurement mode
         self._edit_meas_action = None  # (idx, 'p1'|'p2'|'move', orig_dict, start_full)
+        self._edit_annot_action = None # (idx, 'tip'|'tail'|'move', orig_dict, start_full)
         self._edit_crop_action = None  # (handle_str, orig_rect, start_full)
         self._hover_img_pt = None
+        self._hover_widget_pt = None
 
     def apply_theme(self):
         self.update()
@@ -658,25 +738,40 @@ class OpticalCanvasWidget(QWidget):
             self.setCursor(Qt.ArrowCursor)
             return
         em = self._effective_mode()
-        self.setCursor(Qt.OpenHandCursor if em == "pan" else Qt.CrossCursor)
+        if em == "pan":
+            self.setCursor(Qt.OpenHandCursor)
+        elif em == "eraser":
+            self.setCursor(Qt.BlankCursor)
+        else:
+            self.setCursor(Qt.CrossCursor)
 
     def set_mode(self, mode):
         self._mode = mode
         self._dragging = False
+        self._drag_scale_bar = None
         self._draw_start_full = None
         self._draw_curr_full = None
         self._click_start_full = None
         self._edit_meas_action = None
+        self._edit_annot_action = None
         self._edit_crop_action = None
+        self._active_eraser_pts = None
         self._update_idle_cursor()
         self.update()
 
     def cancel_active_draw(self):
         """Cancel pending 2-click measurement or drag without losing existing items. Returns True if cancelled."""
-        if self._click_start_full is not None or self._draw_start_full is not None:
+        if (
+            self._click_start_full is not None
+            or self._draw_start_full is not None
+            or self._active_eraser_pts is not None
+            or self._drag_scale_bar is not None
+        ):
             self._click_start_full = None
             self._draw_start_full = None
             self._draw_curr_full = None
+            self._active_eraser_pts = None
+            self._drag_scale_bar = None
             self.update()
             return True
         return False
@@ -699,7 +794,11 @@ class OpticalCanvasWidget(QWidget):
                 self._draw_start_full = None
                 self._draw_curr_full = None
                 self._edit_meas_action = None
+                self._edit_annot_action = None
                 self._edit_crop_action = None
+                self._drag_scale_bar = None
+                self._active_eraser_pts = None
+                self._undo_stack = []
 
                 if saved_state:
                     self._rotation_deg = float(saved_state.get("rotation_deg", 0.0))
@@ -709,6 +808,20 @@ class OpticalCanvasWidget(QWidget):
                     self._measurements = [normalize_measurement(m, i) for i, m in enumerate(saved_state.get("measurements", []), 1)]
                     self._meas_counter = max(len(self._measurements), int(saved_state.get("meas_counter", len(self._measurements))))
                     self._show_measurements = bool(saved_state.get("show_measurements", True))
+                    self._annotations = [normalize_annotation(a) for a in saved_state.get("annotations", [])]
+                    self._show_annotations = bool(saved_state.get("show_annotations", True))
+                    self._annot_num_counter = int(saved_state.get("annot_num_counter", 0))
+                    self._annot_letter_counter = int(saved_state.get("annot_letter_counter", 0))
+                    self._eraser_strokes = [
+                        {
+                            "mode": str(st.get("mode", "inpaint")),
+                            "radius": float(st.get("radius", 30.0)),
+                            "color": str(st.get("color", "#FFFFFF")),
+                            "points": [tuple(pt) for pt in st.get("points", [])],
+                        }
+                        for st in saved_state.get("eraser_strokes", [])
+                    ]
+                    self._scale_bar_custom_pos = saved_state.get("scale_bar_custom_pos", None)
                     self._crop_rect = saved_state.get("crop_rect", None)
                 else:
                     self._rotation_deg = 0.0
@@ -718,12 +831,22 @@ class OpticalCanvasWidget(QWidget):
                     self._measurements = []
                     self._meas_counter = 0
                     self._show_measurements = True
+                    self._annotations = []
+                    self._show_annotations = True
+                    self._annot_num_counter = 0
+                    self._annot_letter_counter = 0
+                    self._eraser_strokes = []
+                    self._scale_bar_custom_pos = None
                     self._crop_rect = None
 
                 self._selected_meas_idx = -1
+                self._selected_annot_idx = -1
                 self._compare_original = False
                 self._rebuild_pixmap(reset_view=True)
                 self.measurements_changed.emit(list(self._measurements))
+                self.annotations_changed.emit(list(self._annotations))
+                self.eraser_changed.emit(len(self._eraser_strokes))
+                self.scale_bar_moved.emit(self._scale_bar_custom_pos)
                 self.crop_changed.emit(self._crop_rect)
                 return
         self.clear_image()
@@ -737,11 +860,26 @@ class OpticalCanvasWidget(QWidget):
             "measurements": [dict(m) for m in self._measurements],
             "meas_counter": self._meas_counter,
             "show_measurements": self._show_measurements,
+            "annotations": [dict(a) for a in self._annotations],
+            "show_annotations": self._show_annotations,
+            "annot_num_counter": self._annot_num_counter,
+            "annot_letter_counter": self._annot_letter_counter,
+            "eraser_strokes": [
+                {
+                    "mode": st["mode"],
+                    "radius": st["radius"],
+                    "color": st["color"],
+                    "points": list(st["points"]),
+                }
+                for st in self._eraser_strokes
+            ],
+            "scale_bar_custom_pos": self._scale_bar_custom_pos,
             "crop_rect": self._crop_rect,
         }
 
     def clear_image(self):
         self._base_bgr = None
+        self._display_bgr = None
         self._pixmap = None
         self._base_full_size = None
         self._full_size = None
@@ -750,9 +888,16 @@ class OpticalCanvasWidget(QWidget):
         self._hover_tile_idx = -1
         self._measurements = []
         self._selected_meas_idx = -1
+        self._annotations = []
+        self._selected_annot_idx = -1
+        self._eraser_strokes = []
+        self._undo_stack = []
+        self._scale_bar_custom_pos = None
         self._crop_rect = None
         self._rotation_deg = 0.0
         self._dragging = False
+        self._drag_scale_bar = None
+        self._active_eraser_pts = None
         self._click_start_full = None
         self._draw_start_full = None
         self._draw_curr_full = None
@@ -760,8 +905,11 @@ class OpticalCanvasWidget(QWidget):
         self._zoom = 1.0
         self._pan = QPointF(0.0, 0.0)
         self._hover_img_pt = None
+        self._hover_widget_pt = None
         self.zoom_changed.emit(1.0, True)
         self.measurements_changed.emit([])
+        self.annotations_changed.emit([])
+        self.eraser_changed.emit(0)
         self.crop_changed.emit(None)
         self.update()
 
@@ -789,22 +937,47 @@ class OpticalCanvasWidget(QWidget):
         if abs(delta) < 1e-4:
             return
 
-        # Transform existing measurements cleanly into true target bounds (0.0px cumulative drift!)
-        if self._full_size is not None and self._base_full_size is not None and self._measurements:
+        # Transform existing measurements, annotations & eraser strokes cleanly into true target bounds (0.0px drift!)
+        if self._full_size is not None and self._base_full_size is not None:
             old_w, old_h = self._full_size
             dst_size = get_rotated_bounds(self._base_full_size[0], self._base_full_size[1], new_angle)
-            rotated_meas = []
-            for m in self._measurements:
-                nx1, ny1 = transform_point_on_rotate(m["x1"], m["y1"], old_w, old_h, delta, dst_size=dst_size)
-                nx2, ny2 = transform_point_on_rotate(m["x2"], m["y2"], old_w, old_h, delta, dst_size=dst_size)
-                rotated_meas.append({"x1": nx1, "y1": ny1, "x2": nx2, "y2": ny2, "label": m["label"]})
-            self._measurements = rotated_meas
+            if self._measurements:
+                rotated_meas = []
+                for m in self._measurements:
+                    nx1, ny1 = transform_point_on_rotate(m["x1"], m["y1"], old_w, old_h, delta, dst_size=dst_size)
+                    nx2, ny2 = transform_point_on_rotate(m["x2"], m["y2"], old_w, old_h, delta, dst_size=dst_size)
+                    rotated_meas.append({"x1": nx1, "y1": ny1, "x2": nx2, "y2": ny2, "label": m["label"]})
+                self._measurements = rotated_meas
+            if self._annotations:
+                rotated_annots = []
+                for a in self._annotations:
+                    nx, ny = transform_point_on_rotate(a["x"], a["y"], old_w, old_h, delta, dst_size=dst_size)
+                    ntx, nty = transform_point_on_rotate(a["tx"], a["ty"], old_w, old_h, delta, dst_size=dst_size)
+                    na = dict(a)
+                    na["x"], na["y"], na["tx"], na["ty"] = nx, ny, ntx, nty
+                    rotated_annots.append(na)
+                self._annotations = rotated_annots
+            if self._eraser_strokes:
+                rotated_strokes = []
+                for st in self._eraser_strokes:
+                    npts = [
+                        transform_point_on_rotate(px, py, old_w, old_h, delta, dst_size=dst_size)
+                        for (px, py) in st["points"]
+                    ]
+                    rotated_strokes.append({
+                        "mode": st["mode"],
+                        "radius": st["radius"],
+                        "color": st["color"],
+                        "points": npts,
+                    })
+                self._eraser_strokes = rotated_strokes
 
         self._rotation_deg = new_angle
         self._crop_rect = None
         self._click_start_full = None
         self._rebuild_pixmap(reset_view=True)
         self.measurements_changed.emit(list(self._measurements))
+        self.annotations_changed.emit(list(self._annotations))
         self.crop_changed.emit(None)
 
     def rotation_deg(self):
@@ -817,13 +990,135 @@ class OpticalCanvasWidget(QWidget):
             self._hover_tile_idx = -1
         self.update()
 
-    def set_scale_bar(self, show, um_per_px, bar_um=0, position="br", style="card"):
+    def set_scale_bar(self, show, um_per_px, bar_um=0, position="br", style="card", color=None, reset_custom_pos=False):
         self._show_scale_bar = bool(show)
         self._um_per_px = float(um_per_px)
         self._scale_bar_um = int(bar_um)
+        old_pos = self._scale_bar_pos
         self._scale_bar_pos = str(position or "br")
         self._scale_bar_style = str(style or "card")
+        if color is not None:
+            self._scale_bar_color = str(color)
+        if reset_custom_pos or (old_pos != self._scale_bar_pos):
+            self._scale_bar_custom_pos = None
+            self.scale_bar_moved.emit(None)
         self.update()
+
+    def scale_bar_custom_pos(self):
+        return self._scale_bar_custom_pos
+
+    def reset_scale_bar_pos(self):
+        self._scale_bar_custom_pos = None
+        self.scale_bar_moved.emit(None)
+        self.update()
+
+    # ---- Annotations API ----
+    def set_annotation_options(self, kind=None, color=None, font_scale=None, bg=None):
+        if kind is not None:
+            self._annot_kind = str(kind)
+        if color is not None:
+            self._annot_color = str(color)
+        if font_scale is not None:
+            self._annot_font_scale = max(0.4, min(3.0, float(font_scale)))
+        if bg is not None:
+            self._annot_bg = bool(bg)
+        self.update()
+
+    def set_show_annotations(self, show):
+        self._show_annotations = bool(show)
+        self.update()
+
+    def show_annotations(self):
+        return self._show_annotations
+
+    def annotations(self):
+        return [dict(a) for a in self._annotations]
+
+    def selected_annotation(self):
+        return self._selected_annot_idx
+
+    def select_annotation(self, idx):
+        self._selected_annot_idx = idx if (0 <= idx < len(self._annotations)) else -1
+        self.update()
+
+    def delete_annotation(self, idx):
+        if 0 <= idx < len(self._annotations):
+            self._annotations.pop(idx)
+            if self._selected_annot_idx == idx:
+                self._selected_annot_idx = -1
+            elif self._selected_annot_idx > idx:
+                self._selected_annot_idx -= 1
+            self.annotations_changed.emit(list(self._annotations))
+            self.update()
+
+    def edit_annotation_text(self, idx, new_text):
+        if 0 <= idx < len(self._annotations):
+            self._annotations[idx]["text"] = str(new_text).strip()
+            self.annotations_changed.emit(list(self._annotations))
+            self.update()
+
+    def clear_annotations(self):
+        self._annotations = []
+        self._selected_annot_idx = -1
+        self._annot_num_counter = 0
+        self._annot_letter_counter = 0
+        self.annotations_changed.emit([])
+        self.update()
+
+    # ---- Eraser API ----
+    def set_eraser_options(self, submode=None, size_level=None, color=None):
+        if submode is not None:
+            self._eraser_submode = str(submode)
+        if size_level is not None:
+            self._eraser_size_level = max(4, min(140, int(size_level)))
+        if color is not None:
+            self._eraser_color = str(color)
+        self.update()
+
+    def _current_eraser_radius_full(self):
+        if not self._full_size:
+            return 30.0
+        short_edge = float(min(self._full_size[0], self._full_size[1]))
+        return max(3.0, short_edge * (self._eraser_size_level / 1000.0))
+
+    def eraser_strokes(self):
+        return [
+            {"mode": st["mode"], "radius": st["radius"], "color": st["color"], "points": list(st["points"])}
+            for st in self._eraser_strokes
+        ]
+
+    def undo_last_eraser(self):
+        if self._eraser_strokes:
+            self._eraser_strokes.pop()
+            self._rebuild_pixmap(reset_view=False)
+            self.eraser_changed.emit(len(self._eraser_strokes))
+            return True
+        return False
+
+    def clear_eraser_strokes(self):
+        if self._eraser_strokes:
+            self._eraser_strokes = []
+            self._rebuild_pixmap(reset_view=False)
+            self.eraser_changed.emit(0)
+
+    def undo_last_action(self):
+        """Smart Ctrl+Z: undo latest action from undo stack (eraser / annotation / measurement)."""
+        while self._undo_stack:
+            kind = self._undo_stack.pop()
+            if kind == "eraser" and self._eraser_strokes:
+                return self.undo_last_eraser()
+            if kind == "annot" and self._annotations:
+                self.delete_annotation(len(self._annotations) - 1)
+                return True
+            if kind == "measure" and self._measurements:
+                self.delete_measurement(len(self._measurements) - 1)
+                return True
+        if self._mode == "eraser" and self._eraser_strokes:
+            return self.undo_last_eraser()
+        if self._mode == "annotate" and self._annotations:
+            self.delete_annotation(len(self._annotations) - 1)
+            return True
+        return self.undo_last_measurement()
 
     def set_crop_aspect(self, ratio):
         self._crop_aspect = float(ratio)
@@ -930,7 +1225,10 @@ class OpticalCanvasWidget(QWidget):
             self._full_size = self._base_full_size
 
         if not self._compare_original:
+            if self._eraser_strokes:
+                img = apply_eraser_strokes_on_bgr(img, self._eraser_strokes, full_size=self._full_size)
             img = apply_image_adjustments(img, self._brightness, self._contrast, self._sharpness)
+        self._display_bgr = img
         rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         h, w, ch = rgb.shape
         qimg = QImage(rgb.data, w, h, ch * w, QImage.Format_RGB888).copy()
@@ -1114,6 +1412,51 @@ class OpticalCanvasWidget(QWidget):
         y1, y2 = sorted([p1[1], p2[1]])
         return (x1, y1, x2, y2)
 
+    def _hit_test_scale_bar(self, pt):
+        if self._show_scale_bar and self._um_per_px > 0 and not self._scale_bar_widget_rect.isEmpty():
+            return self._scale_bar_widget_rect.adjusted(-4, -4, 4, 4).contains(pt)
+        return False
+
+    def _hit_test_annotation(self, pt):
+        """Return (idx, 'tip'|'tail'|'move') or None."""
+        if not self._show_annotations or not self._annotations:
+            return None
+        px, py = pt.x(), pt.y()
+        for i in range(len(self._annotations) - 1, -1, -1):
+            a = self._annotations[i]
+            if a["kind"] == "arrow":
+                wtip = self._full_to_widget(a["x"], a["y"])
+                wtail = self._full_to_widget(a["tx"], a["ty"])
+                if math.hypot(px - wtip.x(), py - wtip.y()) <= 11.0:
+                    return (i, "tip")
+                if math.hypot(px - wtail.x(), py - wtail.y()) <= 12.0:
+                    return (i, "tail")
+                if _dist_point_to_seg(px, py, wtail.x(), wtail.y(), wtip.x(), wtip.y()) <= 8.0:
+                    return (i, "move")
+            else:
+                wp = self._full_to_widget(a["x"], a["y"])
+                hit_r = max(16.0, 14.0 * a.get("font_scale", 1.0))
+                if a["kind"] == "text":
+                    hit_w = max(hit_r, len(a.get("text", "")) * 6.5 * a.get("font_scale", 1.0) + 12.0)
+                    if abs(px - wp.x()) <= hit_w and abs(py - wp.y()) <= hit_r:
+                        return (i, "move")
+                else:
+                    if math.hypot(px - wp.x(), py - wp.y()) <= hit_r:
+                        return (i, "move")
+        return None
+
+    def _pick_color_at_full(self, fx, fy):
+        """Sample displayed BGR image at full-res (fx, fy) and return '#RRGGBB'."""
+        src = self._display_bgr if self._display_bgr is not None else self._base_bgr
+        if src is None or self._full_size is None:
+            return "#FFFFFF"
+        ph, pw = src.shape[:2]
+        fw, fh = self._full_size
+        ix = max(0, min(pw - 1, int(round(fx / max(1.0, float(fw)) * (pw - 1)))))
+        iy = max(0, min(ph - 1, int(round(fy / max(1.0, float(fh)) * (ph - 1)))))
+        b, g, r = [int(v) for v in src[iy, ix]]
+        return f"#{r:02X}{g:02X}{b:02X}"
+
     # ---- Qt Events ----
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -1142,6 +1485,18 @@ class OpticalCanvasWidget(QWidget):
             self._show_canvas_context_menu(event.pos(), event.globalPos())
             return
 
+        # Left-click drag on scale bar (works in pan / measure / annotate when not busy drawing)
+        if (
+            event.button() == Qt.LeftButton
+            and em in ("pan", "measure", "annotate")
+            and self._click_start_full is None
+            and self._hit_test_scale_bar(pt)
+        ):
+            self._drag_scale_bar = (pt.x() - self._scale_bar_widget_rect.left(), pt.y() - self._scale_bar_widget_rect.top())
+            self.setCursor(Qt.SizeAllCursor)
+            self.update()
+            return
+
         if event.button() == Qt.MiddleButton or (event.button() == Qt.LeftButton and em == "pan"):
             self._dragging = True
             self._drag_start_pos = event.pos()
@@ -1150,6 +1505,65 @@ class OpticalCanvasWidget(QWidget):
             return
 
         if event.button() != Qt.LeftButton:
+            return
+
+        if em == "eyedropper":
+            if self._image_draw_rect().contains(pt):
+                fx, fy = self._widget_to_full(pt)
+                picked = self._pick_color_at_full(fx, fy)
+                self._eraser_color = picked
+                self._eraser_submode = "color"
+                self.eyedropper_picked.emit(picked)
+                self.set_mode("eraser")
+            return
+
+        if em == "eraser":
+            if self._image_draw_rect().contains(pt):
+                fp = self._widget_to_full(pt)
+                self._active_eraser_pts = [fp]
+                self.update()
+            return
+
+        if em == "annotate":
+            if not self._show_annotations:
+                return
+            hit_a = self._hit_test_annotation(pt)
+            if hit_a is not None:
+                idx, kind = hit_a
+                self._selected_annot_idx = idx
+                self.annotation_selected.emit(idx)
+                self._edit_annot_action = (idx, kind, dict(self._annotations[idx]), self._widget_to_full(pt))
+                self.update()
+                return
+            if self._image_draw_rect().contains(pt):
+                fp = self._widget_to_full(pt)
+                if self._annot_kind == "arrow":
+                    self._drag_start_pos = event.pos()
+                    self._draw_start_full = fp
+                    self._draw_curr_full = fp
+                    self.update()
+                elif self._annot_kind == "number":
+                    self._annot_num_counter += 1
+                    self._commit_new_annotation({
+                        "kind": "number", "x": fp[0], "y": fp[1], "tx": fp[0], "ty": fp[1],
+                        "text": str(self._annot_num_counter),
+                        "color": self._annot_color, "font_scale": self._annot_font_scale, "bg": self._annot_bg,
+                    })
+                elif self._annot_kind == "letter":
+                    self._annot_letter_counter += 1
+                    self._commit_new_annotation({
+                        "kind": "letter", "x": fp[0], "y": fp[1], "tx": fp[0], "ty": fp[1],
+                        "text": _index_to_letters(self._annot_letter_counter),
+                        "color": self._annot_color, "font_scale": self._annot_font_scale, "bg": self._annot_bg,
+                    })
+                else:
+                    txt, ok = QInputDialog.getText(self, "添加文字标注", "输入标注文字（支持中英文、数字与希腊字母）：")
+                    if ok and txt.strip():
+                        self._commit_new_annotation({
+                            "kind": "text", "x": fp[0], "y": fp[1], "tx": fp[0], "ty": fp[1],
+                            "text": txt.strip(),
+                            "color": self._annot_color, "font_scale": self._annot_font_scale, "bg": self._annot_bg,
+                        })
             return
 
         if em == "measure":
@@ -1206,7 +1620,33 @@ class OpticalCanvasWidget(QWidget):
         if self._pixmap is None:
             return
         pt = QPointF(event.pos())
+        self._hover_widget_pt = pt
         em = self._effective_mode()
+
+        # Dragging scale bar to custom position
+        if self._drag_scale_bar is not None:
+            tr = self._scale_bar_target_rect
+            br = self._scale_bar_widget_rect
+            avail_w = max(1.0, tr.width() - br.width())
+            avail_h = max(1.0, tr.height() - br.height())
+            new_x1 = pt.x() - self._drag_scale_bar[0]
+            new_y1 = pt.y() - self._drag_scale_bar[1]
+            rx = max(0.0, min(1.0, (new_x1 - tr.left()) / avail_w))
+            ry = max(0.0, min(1.0, (new_y1 - tr.top()) / avail_h))
+            self._scale_bar_custom_pos = (rx, ry)
+            self.update()
+            return
+
+        # Active eraser stroke dragging
+        if self._active_eraser_pts is not None:
+            fp = self._widget_to_full(pt)
+            last = self._active_eraser_pts[-1]
+            min_step = max(2.0, self._current_eraser_radius_full() * 0.25)
+            if math.hypot(fp[0] - last[0], fp[1] - last[1]) >= min_step:
+                self._active_eraser_pts.append(fp)
+            self._hover_img_pt = (int(fp[0]), int(fp[1]))
+            self.update()
+            return
 
         if self._dragging:
             delta = event.pos() - self._drag_last
@@ -1214,6 +1654,26 @@ class OpticalCanvasWidget(QWidget):
             self._fit_mode = False
             self._pan += QPointF(delta.x(), delta.y())
             self.zoom_changed.emit(self._zoom, False)
+            self.update()
+            return
+
+        # Editing existing annotation position / arrow endpoints
+        if self._edit_annot_action is not None:
+            idx, kind, orig, start_f = self._edit_annot_action
+            curr_f = self._widget_to_full(pt)
+            fw, fh = float(self._full_size[0]), float(self._full_size[1])
+            a = self._annotations[idx]
+            if kind == "tip":
+                a["x"], a["y"] = curr_f
+            elif kind == "tail":
+                a["tx"], a["ty"] = curr_f
+            else:
+                dx, dy = curr_f[0] - start_f[0], curr_f[1] - start_f[1]
+                a["x"] = max(0.0, min(fw, orig["x"] + dx))
+                a["y"] = max(0.0, min(fh, orig["y"] + dy))
+                a["tx"] = max(0.0, min(fw, orig["tx"] + dx))
+                a["ty"] = max(0.0, min(fh, orig["ty"] + dy))
+            self._hover_img_pt = (int(curr_f[0]), int(curr_f[1]))
             self.update()
             return
 
@@ -1314,6 +1774,7 @@ class OpticalCanvasWidget(QWidget):
 
         # Idle hover feedback
         rect = self._image_draw_rect()
+        self._hover_scale_bar = self._hit_test_scale_bar(pt)
         if rect.contains(pt):
             fx, fy = self._widget_to_full(pt)
             self._hover_img_pt = (int(fx), int(fy))
@@ -1322,7 +1783,16 @@ class OpticalCanvasWidget(QWidget):
             hits = self._tiles_at_full(fx, fy)
             self._hover_tile_idx = hits[-1] if hits else -1
 
-            if em == "measure":
+            if self._hover_scale_bar and em in ("pan", "measure", "annotate"):
+                self.setCursor(Qt.SizeAllCursor)
+            elif em == "eraser":
+                self.setCursor(Qt.BlankCursor)
+            elif em == "eyedropper":
+                self.setCursor(Qt.CrossCursor)
+            elif em == "annotate":
+                hit_a = self._hit_test_annotation(pt)
+                self.setCursor(Qt.SizeAllCursor if hit_a else Qt.CrossCursor)
+            elif em == "measure":
                 hit = self._hit_test_measurement(pt)
                 self.setCursor(Qt.SizeAllCursor if hit else Qt.CrossCursor)
             elif em == "crop":
@@ -1342,10 +1812,37 @@ class OpticalCanvasWidget(QWidget):
         else:
             self._hover_img_pt = None
             self._hover_tile_idx = -1
-            self.setCursor(Qt.ArrowCursor)
+            self.setCursor(Qt.SizeAllCursor if (self._hover_scale_bar and em in ("pan", "measure", "annotate")) else Qt.ArrowCursor)
         self.update()
 
     def mouseReleaseEvent(self, event):
+        if self._drag_scale_bar is not None and event.button() == Qt.LeftButton:
+            self._drag_scale_bar = None
+            self.scale_bar_moved.emit(self._scale_bar_custom_pos)
+            self._update_idle_cursor()
+            self.update()
+            return
+
+        if self._active_eraser_pts is not None and event.button() == Qt.LeftButton:
+            pts = self._active_eraser_pts
+            self._active_eraser_pts = None
+            if pts:
+                self._eraser_strokes.append({
+                    "mode": self._eraser_submode,
+                    "radius": self._current_eraser_radius_full(),
+                    "color": self._eraser_color,
+                    "points": pts,
+                })
+                self._undo_stack.append("eraser")
+                self._rebuild_pixmap(reset_view=False)
+                self.eraser_changed.emit(len(self._eraser_strokes))
+            return
+
+        if self._edit_annot_action is not None:
+            self._edit_annot_action = None
+            self.annotations_changed.emit(list(self._annotations))
+            self.update()
+            return
         if self._dragging and event.button() in (Qt.LeftButton, Qt.MiddleButton):
             self._dragging = False
             moved = (event.pos() - self._drag_start_pos).manhattanLength()
@@ -1411,6 +1908,17 @@ class OpticalCanvasWidget(QWidget):
                     else:
                         delta = ang
                     self.straighten_requested.emit(delta)
+            elif em == "annotate" and self._annot_kind == "arrow":
+                if math.hypot(p2[0] - p1[0], p2[1] - p1[1]) > 10.0:
+                    self._commit_new_annotation({
+                        "kind": "arrow",
+                        "tx": p1[0], "ty": p1[1],
+                        "x": p2[0], "y": p2[1],
+                        "text": "",
+                        "color": self._annot_color,
+                        "font_scale": self._annot_font_scale,
+                        "bg": self._annot_bg,
+                    })
             elif em == "crop":
                 fw, fh = float(self._full_size[0]), float(self._full_size[1])
                 eff_ratio = self._crop_aspect if self._crop_aspect > 0 else (1.0 if (event.modifiers() & Qt.ShiftModifier) else 0.0)
@@ -1419,6 +1927,14 @@ class OpticalCanvasWidget(QWidget):
                     self._crop_rect = (x1, y1, x2, y2)
                     self.crop_changed.emit(self._crop_rect)
             self.update()
+
+    def _commit_new_annotation(self, annot_dict):
+        self._annotations.append(normalize_annotation(annot_dict))
+        self._selected_annot_idx = len(self._annotations) - 1
+        self._undo_stack.append("annot")
+        self.annotations_changed.emit(list(self._annotations))
+        self.annotation_selected.emit(self._selected_annot_idx)
+        self.update()
 
     def _commit_new_measurement(self, p1, p2):
         if math.hypot(p2[0] - p1[0], p2[1] - p1[1]) <= 6.0:
@@ -1429,6 +1945,7 @@ class OpticalCanvasWidget(QWidget):
             "label": f"L{self._meas_counter}",
         })
         self._selected_meas_idx = len(self._measurements) - 1
+        self._undo_stack.append("measure")
         self.measurements_changed.emit(list(self._measurements))
         self.measurement_selected.emit(self._selected_meas_idx)
 
@@ -1436,6 +1953,9 @@ class OpticalCanvasWidget(QWidget):
         pt = QPointF(local_pos)
         menu = QMenu(self)
         act_del_meas = None
+        act_edit_annot = None
+        act_del_annot = None
+        act_reset_sb = None
         act_open_tile = None
         act_clear_tile = None
 
@@ -1443,6 +1963,16 @@ class OpticalCanvasWidget(QWidget):
         if hit_m is not None:
             m_idx = hit_m[0]
             act_del_meas = menu.addAction(f"删除测距「{self._measurements[m_idx]['label']}」")
+
+        hit_a = self._hit_test_annotation(pt)
+        if hit_a is not None:
+            a_idx = hit_a[0]
+            a_txt = self._annotations[a_idx]["text"] or "箭头"
+            act_edit_annot = menu.addAction(f"编辑标注文字「{a_txt[:10]}」")
+            act_del_annot = menu.addAction(f"删除标注「{a_txt[:10]}」")
+
+        if self._hit_test_scale_bar(pt) and self._scale_bar_custom_pos is not None:
+            act_reset_sb = menu.addAction("比例尺归位到默认角落")
 
         tile_name = None
         if self._show_tiles and self._image_draw_rect().contains(pt):
@@ -1462,19 +1992,42 @@ class OpticalCanvasWidget(QWidget):
             return
         if chosen == act_del_meas:
             self.delete_measurement(hit_m[0])
+        elif chosen == act_edit_annot:
+            self._prompt_edit_annotation(hit_a[0])
+        elif chosen == act_del_annot:
+            self.delete_annotation(hit_a[0])
+        elif chosen == act_reset_sb:
+            self.reset_scale_bar_pos()
         elif chosen == act_open_tile and tile_name:
             self.open_tile_requested.emit(tile_name)
         elif chosen == act_clear_tile:
             self._selected_tile_idx = -1
             self.update()
 
+    def _prompt_edit_annotation(self, idx):
+        if 0 <= idx < len(self._annotations):
+            old = self._annotations[idx]["text"]
+            new_t, ok = QInputDialog.getText(self, "编辑标注文字", "输入新的标注文字（箭头可留空）：", text=old)
+            if ok:
+                if self._annotations[idx]["kind"] == "arrow" or new_t.strip():
+                    self.edit_annotation_text(idx, new_t)
+
     def mouseDoubleClickEvent(self, event):
-        if event.button() == Qt.LeftButton and self._pixmap is not None and self._effective_mode() == "pan":
-            self.fit_to_window()
+        if event.button() == Qt.LeftButton and self._pixmap is not None:
+            em = self._effective_mode()
+            if em == "annotate":
+                hit_a = self._hit_test_annotation(QPointF(event.pos()))
+                if hit_a is not None:
+                    self._prompt_edit_annotation(hit_a[0])
+                    return
+            if em == "pan":
+                self.fit_to_window()
 
     def leaveEvent(self, event):
         self._hover_img_pt = None
+        self._hover_widget_pt = None
         self._hover_tile_idx = -1
+        self._hover_scale_bar = False
         self.update()
 
     # ---- Paint ----
@@ -1622,6 +2175,57 @@ class OpticalCanvasWidget(QWidget):
                 if self._mode == "measure" and live_start and self._draw_curr_full:
                     self._draw_measure_line(p, *live_start, *self._draw_curr_full, f"L{self._meas_counter + 1}", selected=True)
 
+            # 3b. Vector annotations (text / number / letter / arrow)
+            if self._show_annotations:
+                for idx_a, a in enumerate(self._annotations):
+                    self._draw_annotation_item(p, a, selected=(idx_a == self._selected_annot_idx))
+                if self._mode == "annotate" and self._annot_kind == "arrow" and self._draw_start_full and self._draw_curr_full:
+                    preview_a = {
+                        "kind": "arrow",
+                        "tx": self._draw_start_full[0], "ty": self._draw_start_full[1],
+                        "x": self._draw_curr_full[0], "y": self._draw_curr_full[1],
+                        "text": "",
+                        "color": self._annot_color,
+                        "font_scale": self._annot_font_scale,
+                        "bg": self._annot_bg,
+                    }
+                    self._draw_annotation_item(p, preview_a, selected=True)
+
+            # 3c. Active eraser live stroke preview + brush ring cursor
+            if self._active_eraser_pts and self._full_size:
+                r_full = self._current_eraser_radius_full()
+                r_w = max(2.0, (r_full / max(1.0, float(self._full_size[0]))) * rect.width())
+                wpts = [self._full_to_widget(px, py) for (px, py) in self._active_eraser_pts]
+                if self._eraser_submode == "color":
+                    c = QColor(self._eraser_color)
+                    c.setAlpha(210)
+                else:
+                    c = QColor(t["ACCENT_AMBER"])
+                    c.setAlpha(115)
+                pen_e = QPen(c, r_w * 2.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+                p.setPen(pen_e)
+                p.setBrush(Qt.NoBrush)
+                if len(wpts) == 1:
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(c)
+                    p.drawEllipse(wpts[0], r_w, r_w)
+                else:
+                    path_e = QPainterPath(wpts[0])
+                    for wp in wpts[1:]:
+                        path_e.lineTo(wp)
+                    p.drawPath(path_e)
+
+            if self._effective_mode() == "eraser" and self._hover_widget_pt is not None and self._full_size:
+                r_full = self._current_eraser_radius_full()
+                r_w = max(3.0, (r_full / max(1.0, float(self._full_size[0]))) * rect.width())
+                hp = self._hover_widget_pt
+                p.setBrush(Qt.NoBrush)
+                p.setPen(QPen(QColor(20, 20, 22, 220), 2.2))
+                p.drawEllipse(hp, r_w, r_w)
+                ring_c = QColor(self._eraser_color) if self._eraser_submode == "color" else QColor(t["ACCENT_AMBER"])
+                p.setPen(QPen(ring_c, 1.3))
+                p.drawEllipse(hp, r_w, r_w)
+
             # 4. Straighten reference line (shows 拉平 or 拉直)
             if self._mode == "straighten" and self._draw_start_full and self._draw_curr_full:
                 wp1 = self._full_to_widget(*self._draw_start_full)
@@ -1655,6 +2259,8 @@ class OpticalCanvasWidget(QWidget):
                     )
                 else:
                     self._draw_scale_bar_preview(p, rect, ref_full_w=float(self._full_size[0]))
+            else:
+                self._scale_bar_widget_rect = QRectF()
 
             # 6. Compare-original indicator banner
             if self._compare_original:
@@ -1686,7 +2292,7 @@ class OpticalCanvasWidget(QWidget):
             p.drawText(
                 QRect(0, 0, w, h),
                 Qt.AlignCenter,
-                "拖入试样文件夹后点击「开始拼接」\n拼接完成的金相全景将在此处显示，支持滚轮缩放与拖拽检视",
+                "拖入试样文件夹点击「开始拼接」，或直接拖入/导入单张图片\n支持滚轮缩放、自由拖动比例尺、测距、文字/标号标注与橡皮擦修补",
             )
 
         p.end()
@@ -1740,12 +2346,106 @@ class OpticalCanvasWidget(QWidget):
         p.setPen(QColor("#F0ECE4"))
         p.drawText(box, Qt.AlignCenter, lbl)
 
+    def _draw_annotation_item(self, p, a, selected=False):
+        kind = a["kind"]
+        fg = QColor(a.get("color", "#F5C518"))
+        rgb = (fg.red(), fg.green(), fg.blue())
+        light_fg = is_light_rgb(rgb)
+        halo = QColor(20, 20, 22, 225) if light_fg else QColor(248, 248, 246, 225)
+        fscale = float(a.get("font_scale", 1.0))
+        with_bg = bool(a.get("bg", True))
+        txt = a.get("text", "")
+
+        pt_size = max(8, int(round(11 * fscale)))
+        font = QFont("Microsoft YaHei UI", pt_size, QFont.DemiBold)
+        p.setFont(font)
+        fm = p.fontMetrics()
+
+        if kind == "arrow":
+            wtail = self._full_to_widget(a["tx"], a["ty"])
+            wtip = self._full_to_widget(a["x"], a["y"])
+            dx, dy = wtip.x() - wtail.x(), wtip.y() - wtail.y()
+            dist = math.hypot(dx, dy)
+            lw = max(1.8, 2.2 * (0.7 + 0.3 * fscale))
+            if dist > 4.0:
+                p.setPen(QPen(halo, lw + 2.2, Qt.SolidLine, Qt.RoundCap))
+                p.drawLine(wtail, wtip)
+                p.setPen(QPen(fg, lw, Qt.SolidLine, Qt.RoundCap))
+                p.drawLine(wtail, wtip)
+
+                # Arrowhead triangle
+                ux, uy = dx / dist, dy / dist
+                head_len = max(10.0, min(dist * 0.45, 13.0 * (0.7 + 0.3 * fscale)))
+                head_w = head_len * 0.48
+                bx, by = wtip.x() - ux * head_len, wtip.y() - uy * head_len
+                px, py = -uy * head_w, ux * head_w
+                tri = QPolygonF([
+                    wtip,
+                    QPointF(bx + px, by + py),
+                    QPointF(bx - px, by - py),
+                ])
+                p.setPen(QPen(halo, 1.2))
+                p.setBrush(fg)
+                p.drawPolygon(tri)
+
+            if self._mode == "annotate" or selected:
+                p.setPen(QPen(fg, 1.4))
+                p.setBrush(QColor("#FFFFFF"))
+                r = 4.0 if selected else 3.0
+                p.drawEllipse(wtail, r, r)
+                p.drawEllipse(wtip, r, r)
+
+            if txt:
+                self._draw_annot_label(p, fm, txt, wtail, fg, halo, light_fg, with_bg, False, selected)
+        else:
+            wp = self._full_to_widget(a["x"], a["y"])
+            self._draw_annot_label(
+                p, fm, txt, wp, fg, halo, light_fg, with_bg,
+                circle_badge=(kind in ("number", "letter")),
+                selected=selected,
+            )
+
+    def _draw_annot_label(self, p, fm, txt, center, fg, halo, light_fg, with_bg, circle_badge, selected):
+        tw = _text_width(fm, txt)
+        th = fm.height()
+        if circle_badge and with_bg:
+            rad = max(11.0, max(tw, th) * 0.68)
+            box = QRectF(center.x() - rad, center.y() - rad, rad * 2.0, rad * 2.0)
+            p.setPen(QPen(QColor("#FFFFFF") if selected else halo, 2.2 if selected else 1.5))
+            p.setBrush(fg)
+            p.drawEllipse(box)
+            p.setPen(QColor(20, 20, 22) if light_fg else QColor(250, 250, 248))
+            p.drawText(box, Qt.AlignCenter, txt)
+        else:
+            bw = tw + 14
+            bh = th + 6
+            box = QRectF(center.x() - bw / 2.0, center.y() - bh / 2.0, bw, bh)
+            if with_bg:
+                bg = QColor(22, 22, 26, 215) if light_fg else QColor(250, 250, 248, 225)
+                p.setPen(QPen(fg, 1.8 if selected else 1.1))
+                p.setBrush(bg)
+                p.drawRoundedRect(box, 4.0, 4.0)
+                p.setPen(fg)
+                p.drawText(box, Qt.AlignCenter, txt)
+            else:
+                p.setPen(halo)
+                for ox, oy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    p.drawText(box.translated(ox, oy), Qt.AlignCenter, txt)
+                p.setPen(fg)
+                p.drawText(box, Qt.AlignCenter, txt)
+                if selected:
+                    p.setPen(QPen(fg, 1.0, Qt.DashLine))
+                    p.setBrush(Qt.NoBrush)
+                    p.drawRoundedRect(box.adjusted(-2, -2, 2, 2), 3.0, 3.0)
+
     def _draw_scale_bar_preview(self, p, target_rect, ref_full_w):
         resolved_um, bar_px_full = resolve_scale_bar_um(ref_full_w, self._um_per_px, self._scale_bar_um)
         if resolved_um <= 0 or bar_px_full <= 0 or target_rect.width() < 40:
+            self._scale_bar_widget_rect = QRectF()
             return
         bar_px_w = (bar_px_full / max(1.0, float(ref_full_w))) * target_rect.width()
         if bar_px_w < 2.0 or bar_px_w > target_rect.width() * 0.85:
+            self._scale_bar_widget_rect = QRectF()
             return
 
         label = format_length_um(resolved_um, ascii_only=False)
@@ -1759,25 +2459,41 @@ class OpticalCanvasWidget(QWidget):
         bh = th + 4 + pad_y * 2 + 4
         margin = 12
 
-        pos = self._scale_bar_pos
-        x1 = (target_rect.left() + margin) if "l" in pos else (target_rect.right() - margin - bw)
-        y1 = (target_rect.top() + margin) if "t" in pos else (target_rect.bottom() - margin - bh)
+        self._scale_bar_target_rect = QRectF(target_rect)
+        if self._scale_bar_custom_pos is not None:
+            rx, ry = self._scale_bar_custom_pos
+            avail_w = max(0.0, target_rect.width() - bw)
+            avail_h = max(0.0, target_rect.height() - bh)
+            x1 = target_rect.left() + rx * avail_w
+            y1 = target_rect.top() + ry * avail_h
+        else:
+            pos = self._scale_bar_pos
+            x1 = (target_rect.left() + margin) if "l" in pos else (target_rect.right() - margin - bw)
+            y1 = (target_rect.top() + margin) if "t" in pos else (target_rect.bottom() - margin - bh)
         box = QRectF(x1, y1, bw, bh)
+        self._scale_bar_widget_rect = QRectF(box)
 
         bx = box.left() + (box.width() - bar_px_w) / 2.0
         by = box.bottom() - pad_y - 4
         txt_rect = QRectF(box.left(), box.top() + pad_y - 1, box.width(), th)
 
-        if self._scale_bar_style == "card":
-            p.setPen(QPen(QColor(30, 30, 32, 180), 1.0))
-            p.setBrush(QColor(252, 252, 250, 232))
-            p.drawRect(box)
-            p.setPen(QColor(20, 20, 22))
-            p.drawText(txt_rect, Qt.AlignCenter, label)
-            p.fillRect(QRectF(bx, by, bar_px_w, 3.5), QColor(20, 20, 22))
+        if self._scale_bar_color:
+            fg = QColor(self._scale_bar_color)
         else:
-            fg = QColor(20, 20, 22) if self._scale_bar_style == "dark" else QColor(250, 250, 248)
-            halo = QColor(250, 250, 248, 210) if self._scale_bar_style == "dark" else QColor(20, 20, 22, 210)
+            fg = QColor(250, 250, 248) if self._scale_bar_style == "light" else QColor(20, 20, 22)
+        light_fg = is_light_rgb((fg.red(), fg.green(), fg.blue()))
+
+        if self._scale_bar_style == "card":
+            plate = QColor(24, 24, 28, 228) if light_fg else QColor(252, 252, 250, 232)
+            border = QColor(210, 210, 215, 190) if light_fg else QColor(30, 30, 32, 180)
+            p.setPen(QPen(border, 1.0))
+            p.setBrush(plate)
+            p.drawRect(box)
+            p.setPen(fg)
+            p.drawText(txt_rect, Qt.AlignCenter, label)
+            p.fillRect(QRectF(bx, by, bar_px_w, 3.5), fg)
+        else:
+            halo = QColor(20, 20, 22, 215) if light_fg else QColor(250, 250, 248, 215)
             p.setPen(halo)
             for ox, oy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
                 p.drawText(txt_rect.translated(ox, oy), Qt.AlignCenter, label)
@@ -1785,6 +2501,11 @@ class OpticalCanvasWidget(QWidget):
             p.drawText(txt_rect, Qt.AlignCenter, label)
             p.fillRect(QRectF(bx - 1, by - 1, bar_px_w + 2, 5.5), halo)
             p.fillRect(QRectF(bx, by, bar_px_w, 3.5), fg)
+
+        if self._hover_scale_bar or self._drag_scale_bar is not None:
+            p.setPen(QPen(QColor(theme.current["ACCENT_AMBER"]), 1.2, Qt.DashLine))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(box.adjusted(-2, -2, 2, 2))
 
     def _draw_corner_badge(self, p, text, align_right=True):
         t = theme.current
