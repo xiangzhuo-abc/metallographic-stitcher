@@ -280,6 +280,9 @@ def build_stylesheet(t=None):
         font-size: 12px;
         font-weight: 500;
     }}
+    QPushButton#SecondaryBtn[compact="true"] {{
+        padding: 0px;
+    }}
     QPushButton#SecondaryBtn:hover {{
         background-color: {t["BG_RAISED_HOVER"]};
         border-color: {t["BORDER_STRONG"]};
@@ -325,6 +328,9 @@ def build_stylesheet(t=None):
         padding: 0px 8px;
         min-height: 28px;
         font-size: 12px;
+    }}
+    QPushButton#ToolBtn[compact="true"] {{
+        padding: 0px;
     }}
     QPushButton#Zoom100Btn {{
         font-family: {FONT_MONO};
@@ -448,5 +454,13 @@ def build_stylesheet(t=None):
         color: {t["TEXT_PRIMARY"]};
         padding: 2px 6px;
         min-height: 24px;
+    }}
+    QComboBox QAbstractItemView {{
+        background-color: {t["BG_RAISED"]};
+        border: 1px solid {t["BORDER_BUTTON"]};
+        color: {t["TEXT_PRIMARY"]};
+        selection-background-color: {t["BG_ACTIVE_ROW"]};
+        selection-color: {t["TEXT_PRIMARY"]};
+        outline: none;
     }}
     """

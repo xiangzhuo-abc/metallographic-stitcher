@@ -8,7 +8,7 @@ import numpy as np
 import cv2
 from PyQt5.QtCore import (
     Qt, QRect, QRectF, QPoint, QPointF, QSize,
-    pyqtSignal, pyqtProperty, QPropertyAnimation, QSequentialAnimationGroup, QEasingCurve
+    pyqtSignal, pyqtProperty, QPropertyAnimation, QEasingCurve
 )
 from PyQt5.QtGui import (
     QPainter, QPen, QBrush, QColor, QPixmap, QImage, QIcon, QFont, QPainterPath, QPolygonF
@@ -23,7 +23,7 @@ from stitch_core import (
     imread_unicode, apply_image_adjustments, rotate_image_bound,
     get_rotated_bounds, resolve_scale_bar_um, format_length_um,
     transform_point_on_rotate, normalize_measurement, find_largest_inscribed_rect,
-    hex_to_rgb, is_light_rgb, apply_eraser_strokes_on_bgr, normalize_annotation
+    is_light_rgb, apply_eraser_strokes_on_bgr, normalize_annotation
 )
 
 
@@ -780,6 +780,7 @@ class OpticalCanvasWidget(QWidget):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
         self._base_bgr = None
+        self._rot_clean_bgr = None     # cached rotated clean BGR for instant compare-original
         self._pre_adj_bgr = None       # cached rotated + eraser-applied BGR for instant slider adjustments
         self._display_bgr = None
         self._pixmap = None
@@ -822,7 +823,6 @@ class OpticalCanvasWidget(QWidget):
         self._measurements = []        # list[dict]
         self._show_measurements = True
         self._selected_meas_idx = -1
-        self._meas_counter = 0
         self._meas_color = "#B8661B"
         self._meas_style = "ticks"     # ticks | arrows | dots | dashed
         self._meas_width = 1.0
@@ -839,8 +839,6 @@ class OpticalCanvasWidget(QWidget):
         self._annot_bg = True
         self._annot_arrow_style = "solid"  # solid | open | dashed | dot
         self._annot_line_width = 1.0
-        self._annot_num_counter = 0
-        self._annot_letter_counter = 0
         self._annot_widget_rects = {}  # idx -> QRectF (cached during paint for 8-handle resize)
 
         self._eraser_strokes = []      # list[dict]
@@ -1045,6 +1043,7 @@ class OpticalCanvasWidget(QWidget):
 
     def clear_image(self):
         self._base_bgr = None
+        self._rot_clean_bgr = None
         self._pre_adj_bgr = None
         self._display_bgr = None
         self._pixmap = None
@@ -1136,6 +1135,7 @@ class OpticalCanvasWidget(QWidget):
                         for (px, py) in st["points"]
                     ]
                     rotated_strokes.append({
+                        "_uid": st.get("_uid", self._next_uid()),
                         "mode": st["mode"],
                         "radius": st["radius"],
                         "color": st["color"],
@@ -1146,7 +1146,7 @@ class OpticalCanvasWidget(QWidget):
         self._rotation_deg = new_angle
         self._crop_rect = None
         self._click_start_full = None
-        self._rebuild_pixmap(reset_view=True)
+        self._rebuild_pixmap(reset_view=True, recompute_base=True)
         self.measurements_changed.emit(list(self._measurements))
         self.annotations_changed.emit(list(self._annotations))
         self.crop_changed.emit(None)
@@ -1161,7 +1161,7 @@ class OpticalCanvasWidget(QWidget):
             self._hover_tile_idx = -1
         self.update()
 
-    def set_scale_bar(self, show, um_per_px, bar_um=0, position="br", style="card", color=None, reset_custom_pos=False):
+    def set_scale_bar(self, show, um_per_px, bar_um=0, position="br", style="card", color=None, reset_custom_pos=False, preserve_custom_pos=False):
         self._show_scale_bar = bool(show)
         self._um_per_px = float(um_per_px)
         self._scale_bar_um = int(bar_um)
@@ -1170,7 +1170,7 @@ class OpticalCanvasWidget(QWidget):
         self._scale_bar_style = str(style or "card")
         if color is not None:
             self._scale_bar_color = str(color)
-        if reset_custom_pos or (old_pos != self._scale_bar_pos):
+        if reset_custom_pos or (not preserve_custom_pos and old_pos != self._scale_bar_pos):
             self._scale_bar_custom_pos = None
             self.scale_bar_moved.emit(None)
         self.update()
@@ -1789,8 +1789,13 @@ class OpticalCanvasWidget(QWidget):
         return None
 
     def _pick_color_at_full(self, fx, fy):
-        """Sample displayed BGR image at full-res (fx, fy) and return '#RRGGBB'."""
-        src = self._display_bgr if self._display_bgr is not None else self._base_bgr
+        """Sample pre-adjustment BGR image at full-res (fx, fy) so solid strokes avoid double adjustments."""
+        if self._compare_original:
+            src = self._rot_clean_bgr if self._rot_clean_bgr is not None else self._base_bgr
+        else:
+            src = self._pre_adj_bgr if self._pre_adj_bgr is not None else (
+                self._rot_clean_bgr if self._rot_clean_bgr is not None else self._base_bgr
+            )
         if src is None or self._full_size is None:
             return "#FFFFFF"
         ph, pw = src.shape[:2]
@@ -2225,15 +2230,29 @@ class OpticalCanvasWidget(QWidget):
             self._active_eraser_pts = None
             if pts:
                 uid = self._next_uid()
-                self._eraser_strokes.append({
+                new_stroke = {
                     "_uid": uid,
                     "mode": self._eraser_submode,
                     "radius": self._current_eraser_radius_full(),
                     "color": self._eraser_color,
                     "points": pts,
-                })
-                self._undo_stack.append(("eraser", uid))
-                self._rebuild_pixmap(reset_view=False, recompute_base=True)
+                }
+                if self._pre_adj_bgr is not None:
+                    try:
+                        next_bgr = apply_eraser_strokes_on_bgr(
+                            self._pre_adj_bgr, [new_stroke], full_size=self._full_size
+                        )
+                    except Exception:
+                        self.update()
+                        return
+                    self._pre_adj_bgr = next_bgr
+                    self._eraser_strokes.append(new_stroke)
+                    self._undo_stack.append(("eraser", uid))
+                    self._rebuild_pixmap(reset_view=False, recompute_base=False)
+                else:
+                    self._eraser_strokes.append(new_stroke)
+                    self._undo_stack.append(("eraser", uid))
+                    self._rebuild_pixmap(reset_view=False, recompute_base=True)
                 self.eraser_changed.emit(len(self._eraser_strokes))
             return
 

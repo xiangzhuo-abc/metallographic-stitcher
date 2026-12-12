@@ -7,7 +7,7 @@ if errorlevel 1 (
     exit /b 1
 )
 set "PYW="
-for /f "delims=" %%I in ('where pythonw 2^>nul') do if not defined PYW set "PYW=%%I"
+for /f "delims=" %%I in ('python -c "import os,sys; p=os.path.join(os.path.dirname(sys.executable),'pythonw.exe'); print(p if os.path.isfile(p) else '')"') do set "PYW=%%I"
 if defined PYW (
     start "" "%PYW%" "%~dp0app.py"
 ) else (

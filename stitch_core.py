@@ -2,6 +2,7 @@ import os
 import time
 import math
 import json
+import importlib
 import numpy as np
 import cv2
 from PIL import Image
@@ -53,7 +54,7 @@ def imread_unicode(path):
 
 def imwrite_unicode(path, img, quality=95):
     ext = os.path.splitext(path)[1].lower()
-    if not ext:
+    if ext not in IMAGE_EXTS:
         path = path + '.jpg'
         ext = '.jpg'
     h, w = img.shape[:2]
@@ -62,7 +63,7 @@ def imwrite_unicode(path, img, quality=95):
     if ext in ('.tif', '.tiff'):
         rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         Image.fromarray(rgb).save(path, compression='tiff_lzw')
-        return
+        return path
     params = []
     if ext in ('.jpg', '.jpeg'):
         params = [int(cv2.IMWRITE_JPEG_QUALITY), quality]
@@ -660,7 +661,8 @@ def apply_image_adjustments(img_bgr, brightness=0, contrast=1.0, sharpness=0.0, 
     out = img_bgr
     if brightness != 0 or abs(contrast - 1.0) > 1e-3:
         beta = brightness + 128.0 * (1.0 - contrast)
-        out = cv2.convertScaleAbs(out, alpha=contrast, beta=beta)
+        lut = np.clip(np.round(np.arange(256, dtype=np.float32) * contrast + beta), 0, 255).astype(np.uint8)
+        out = cv2.LUT(out, lut)
     if sharpness > 1e-3:
         blur = cv2.GaussianBlur(out, (0, 0), max(0.8, float(sharp_sigma)))
         out = cv2.addWeighted(out, 1.0 + sharpness, blur, -sharpness, 0)
@@ -805,8 +807,18 @@ def draw_scale_bar_on_bgr(
     font_scale = max(0.55, min(w, h) / 1600.0)
     thickness = max(1, int(round(font_scale * 2.0)))
 
-    label = format_length_um(resolved_um, ascii_only=True)
-    (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
+    label = format_length_um(resolved_um, ascii_only=False)
+    font = _load_cjk_font(int(round(font_scale * 26)))
+    if font is not None:
+        from PIL import ImageDraw
+        dummy = Image.new("RGB", (4, 4))
+        d0 = ImageDraw.Draw(dummy)
+        bbox = d0.textbbox((0, 0), label, font=font)
+        tw = max(1, bbox[2] - bbox[0])
+        th = max(1, bbox[3] - bbox[1])
+    else:
+        label = format_length_um(resolved_um, ascii_only=True)
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
 
     pad_x = max(12, int(margin * 0.55))
     pad_y = max(8, int(margin * 0.42))
@@ -845,12 +857,39 @@ def draw_scale_bar_on_bgr(
         fg_bgr = (fg_rgb[2], fg_rgb[1], fg_rgb[0])
         fg_is_light = is_light_rgb(fg_rgb)
     else:
-        if style == "light":
-            fg_bgr = (248, 248, 246)
-            fg_is_light = True
+        fg_rgb = (248, 248, 246) if style == "light" else (20, 20, 22)
+        fg_bgr = (fg_rgb[2], fg_rgb[1], fg_rgb[0])
+        fg_is_light = (style == "light")
+
+    def _put_sb_text(target_bgr):
+        if font is not None:
+            from PIL import ImageDraw
+            text_y_top = by1 - pad_y - th
+            stroke_w = max(2, thickness)
+            halo_pad = (stroke_w + 2) if style != "card" else 4
+            px1_t = max(0, tx - halo_pad)
+            py1_t = max(0, text_y_top - halo_pad)
+            px2_t = min(w, tx + tw + halo_pad)
+            py2_t = min(h, text_y_top + th + halo_pad)
+            if px2_t > px1_t and py2_t > py1_t:
+                patch = Image.fromarray(cv2.cvtColor(target_bgr[py1_t:py2_t, px1_t:px2_t], cv2.COLOR_BGR2RGB))
+                draw = ImageDraw.Draw(patch)
+                draw_x = tx - px1_t - bbox[0]
+                draw_y = text_y_top - py1_t - bbox[1]
+                if style == "card":
+                    draw.text((draw_x, draw_y), label, font=font, fill=fg_rgb)
+                else:
+                    halo_rgb = (20, 20, 22) if fg_is_light else (248, 248, 246)
+                    draw.text(
+                        (draw_x, draw_y), label, font=font, fill=fg_rgb,
+                        stroke_width=stroke_w, stroke_fill=halo_rgb,
+                    )
+                target_bgr[py1_t:py2_t, px1_t:px2_t] = cv2.cvtColor(np.array(patch), cv2.COLOR_RGB2BGR)
         else:
-            fg_bgr = (20, 20, 22)
-            fg_is_light = False
+            if style != "card":
+                halo_bgr = (20, 20, 22) if fg_is_light else (248, 248, 246)
+                cv2.putText(target_bgr, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, font_scale, halo_bgr, max(2, thickness + 2), cv2.LINE_AA)
+            cv2.putText(target_bgr, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, font_scale, fg_bgr, thickness, cv2.LINE_AA)
 
     if style == "card":
         roi = img_bgr[y1:y2, x1:x2]
@@ -861,14 +900,13 @@ def draw_scale_bar_on_bgr(
         cv2.addWeighted(plate, 0.90, roi, 0.10, 0, roi)
         cv2.rectangle(img_bgr, (x1, y1), (x2 - 1, y2 - 1), border_bgr, max(1, thickness // 2))
         cv2.rectangle(img_bgr, (bx1, by1), (bx1 + bar_px, by2), fg_bgr, -1)
-        cv2.putText(img_bgr, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, font_scale, fg_bgr, thickness, cv2.LINE_AA)
+        _put_sb_text(img_bgr)
     else:
         halo = (20, 20, 22) if fg_is_light else (248, 248, 246)
-        halo_t = max(2, thickness + 2)
-        cv2.rectangle(img_bgr, (bx1 - 1, by1 - 1), (bx1 + bar_px + 1, by2 + 1), halo, -1)
+        bar_halo = max(1, thickness // 4)
+        cv2.rectangle(img_bgr, (bx1 - bar_halo, by1 - bar_halo), (bx1 + bar_px + bar_halo, by2 + bar_halo), halo, -1)
         cv2.rectangle(img_bgr, (bx1, by1), (bx1 + bar_px, by2), fg_bgr, -1)
-        cv2.putText(img_bgr, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, font_scale, halo, halo_t, cv2.LINE_AA)
-        cv2.putText(img_bgr, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, font_scale, fg_bgr, thickness, cv2.LINE_AA)
+        _put_sb_text(img_bgr)
     return img_bgr
 
 
@@ -951,37 +989,38 @@ def _load_cjk_font(pixel_size):
 
 
 def _draw_unicode_label_box(img_bgr, text, mx, my, line_t, font_scale, text_t, border_rgb=(184, 102, 27)):
-    """Render a crisp dark-plated label box onto img_bgr in-place, supporting full Chinese Unicode."""
+    """Render a crisp dark-plated label box onto img_bgr in-place, uniformly using Pillow TrueType when available."""
     h, w = img_bgr.shape[:2]
     pad = max(5, line_t * 3)
     border_bgr = (border_rgb[2], border_rgb[1], border_rgb[0])
 
-    if not text.isascii():
-        font = _load_cjk_font(int(round(font_scale * 24)))
-        if font is not None:
-            from PIL import ImageDraw
-            dummy = Image.new("RGB", (4, 4))
-            d0 = ImageDraw.Draw(dummy)
-            bbox = d0.textbbox((0, 0), text, font=font)
-            tw = bbox[2] - bbox[0]
-            th = bbox[3] - bbox[1]
-            box_w = tw + pad * 2
-            box_h = th + pad * 2
-            rx1 = max(2, min(max(2, w - box_w - 2), mx - box_w // 2))
-            ry1 = max(2, min(max(2, h - box_h - 2), my - box_h - pad // 2))
-            rx2 = min(w - 1, rx1 + box_w)
-            ry2 = min(h - 1, ry1 + box_h)
-            bw, bh = rx2 - rx1, ry2 - ry1
-            if bw > 4 and bh > 4:
-                patch = Image.new("RGB", (bw, bh), (26, 24, 24))
-                draw = ImageDraw.Draw(patch)
-                draw.rectangle([0, 0, bw - 1, bh - 1], outline=border_rgb, width=max(1, line_t // 2))
-                draw.text((pad - bbox[0], pad - bbox[1]), text, font=font, fill=(245, 242, 236))
-                img_bgr[ry1:ry2, rx1:rx2] = cv2.cvtColor(np.array(patch), cv2.COLOR_RGB2BGR)
-                return
+    font = _load_cjk_font(int(round(font_scale * 24)))
+    if font is not None:
+        from PIL import ImageDraw
+        dummy = Image.new("RGB", (4, 4))
+        d0 = ImageDraw.Draw(dummy)
+        bbox = d0.textbbox((0, 0), text, font=font)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        box_w = tw + pad * 2
+        box_h = th + pad * 2
+        rx1 = max(2, min(max(2, w - box_w - 2), mx - box_w // 2))
+        ry1 = max(2, min(max(2, h - box_h - 2), my - box_h - pad // 2))
+        rx2 = min(w - 1, rx1 + box_w)
+        ry2 = min(h - 1, ry1 + box_h)
+        bw, bh = rx2 - rx1, ry2 - ry1
+        if bw > 4 and bh > 4:
+            patch = Image.new("RGB", (bw, bh), (26, 24, 24))
+            draw = ImageDraw.Draw(patch)
+            draw.rectangle([0, 0, bw - 1, bh - 1], outline=border_rgb, width=max(1, line_t // 2))
+            draw.text((pad - bbox[0], pad - bbox[1]), text, font=font, fill=(245, 242, 236))
+            img_bgr[ry1:ry2, rx1:rx2] = cv2.cvtColor(np.array(patch), cv2.COLOR_RGB2BGR)
+            return
 
-    # Fast ASCII OpenCV path (or fallback if no CJK font installed)
-    safe_text = text if text.isascii() else text.encode("ascii", "ignore").decode("ascii") or "L"
+    # Fallback ASCII OpenCV path if no TrueType font installed
+    safe_text = text.replace("μm", "um")
+    if not safe_text.isascii():
+        safe_text = safe_text.encode("ascii", "ignore").decode("ascii") or "L"
     (tw, th), _ = cv2.getTextSize(safe_text, cv2.FONT_HERSHEY_SIMPLEX, font_scale, text_t)
     box_w = tw + pad * 2
     box_h = th + pad * 2
@@ -1065,9 +1104,8 @@ def draw_measurements_on_bgr(img_bgr, measurements, um_per_px=0.0):
         dist_px = math.hypot(x2 - x1, y2 - y1)
         tag = m["label"]
         show_name = m.get("show_name", True)
-        use_ascii = (not show_name) or tag.isascii()
         if um_per_px > 0:
-            val_part = format_length_um(dist_px * um_per_px, ascii_only=use_ascii)
+            val_part = format_length_um(dist_px * um_per_px, ascii_only=False)
         else:
             val_part = f"{dist_px:.1f} px"
         lbl = f"{tag}: {val_part}" if show_name else val_part
@@ -1182,11 +1220,25 @@ def _split_polyline_chunks(pts, max_span):
     """Split a long polyline into overlapping sub-polylines whose bounding box span <= max_span."""
     if len(pts) <= 1:
         return [pts]
+    dense = [pts[0]]
+    for p1 in pts[1:]:
+        p0 = dense[-1]
+        seg_span = max(abs(p1[0] - p0[0]), abs(p1[1] - p0[1]))
+        if seg_span > max_span:
+            n_sub = int(math.ceil(seg_span / float(max_span)))
+            for k in range(1, n_sub + 1):
+                dense.append((
+                    int(round(p0[0] + (p1[0] - p0[0]) * k / n_sub)),
+                    int(round(p0[1] + (p1[1] - p0[1]) * k / n_sub)),
+                ))
+        else:
+            dense.append(p1)
+
     chunks = []
-    cur = [pts[0]]
-    min_x = max_x = pts[0][0]
-    min_y = max_y = pts[0][1]
-    for pt in pts[1:]:
+    cur = [dense[0]]
+    min_x = max_x = dense[0][0]
+    min_y = max_y = dense[0][1]
+    for pt in dense[1:]:
         nmin_x, nmax_x = min(min_x, pt[0]), max(max_x, pt[0])
         nmin_y, nmax_y = min(min_y, pt[1]), max(max_y, pt[1])
         if max(nmax_x - nmin_x, nmax_y - nmin_y) > max_span and len(cur) >= 2:
@@ -1222,6 +1274,17 @@ def apply_eraser_strokes_on_bgr(img_bgr, strokes, full_size=None, offset=(0.0, 0
     else:
         sx = sy = sr = 1.0
 
+    # Probe optional AI inpaint module once before iterating strokes
+    ai_mod = None
+    use_lama = False
+    if any(str(st.get("mode", "")) == "lama" for st in strokes):
+        try:
+            ai_mod = importlib.import_module("ai_inpaint")
+            use_lama = ai_mod.is_lama_available()
+        except Exception:
+            ai_mod = None
+            use_lama = False
+
     for st in strokes:
         pts_raw = st.get("points") or []
         if not pts_raw:
@@ -1244,6 +1307,42 @@ def apply_eraser_strokes_on_bgr(img_bgr, strokes, full_size=None, offset=(0.0, 0
                 cv2.polylines(out, [arr], False, bgr, max(1, r_px * 2), cv2.LINE_AA)
                 cv2.circle(out, pts[0], r_px, bgr, -1, cv2.LINE_AA)
                 cv2.circle(out, pts[-1], r_px, bgr, -1, cv2.LINE_AA)
+        elif mode == "lama":
+            # Optional Scheme B: Local LaMa AI inpainting with adaptive context window & safe Scheme A fallback
+            pad = max(64, min(220, int(r_px * 3.5 + 32)))
+            max_span = max(320, min(520, int(r_px * 10)))
+            for chunk in _split_polyline_chunks(pts, max_span=max_span):
+                cxs = [p[0] for p in chunk]
+                cys = [p[1] for p in chunk]
+                rx1 = max(0, min(cxs) - r_px - pad)
+                ry1 = max(0, min(cys) - r_px - pad)
+                rx2 = min(w, max(cxs) + r_px + pad)
+                ry2 = min(h, max(cys) + r_px + pad)
+                rw, rh = rx2 - rx1, ry2 - ry1
+                if rw <= 8 or rh <= 8:
+                    continue
+
+                roi = out[ry1:ry2, rx1:rx2]
+                mask = np.zeros((rh, rw), dtype=np.uint8)
+                rel_pts = [(px - rx1, py - ry1) for (px, py) in chunk]
+                if len(rel_pts) == 1:
+                    cv2.circle(mask, rel_pts[0], r_px, 255, -1)
+                else:
+                    arr = np.array(rel_pts, dtype=np.int32).reshape((-1, 1, 2))
+                    cv2.polylines(mask, [arr], False, 255, max(1, r_px * 2))
+                    cv2.circle(mask, rel_pts[0], r_px, 255, -1)
+                    cv2.circle(mask, rel_pts[-1], r_px, 255, -1)
+
+                if not np.any(mask):
+                    continue
+                if use_lama and ai_mod is not None:
+                    try:
+                        out[ry1:ry2, rx1:rx2] = ai_mod.lama_inpaint_roi(roi, mask)
+                    except Exception as e:
+                        print(f"[AI Inpaint fallback -> Scheme A]: {e}")
+                        out[ry1:ry2, rx1:rx2] = _inpaint_roi_with_texture(roi, mask, r_px)
+                else:
+                    out[ry1:ry2, rx1:rx2] = _inpaint_roi_with_texture(roi, mask, r_px)
         else:
             # Native-resolution segmented local ROI texture-inpaint (no blurry full-box downscale!)
             pad = max(16, min(160, r_px * 2 + 12))
@@ -1476,6 +1575,10 @@ def export_processed_fullres(
         y1, y2 = max(0, min(h, y1)), max(0, min(h, y2))
         if x2 - x1 > 10 and y2 - y1 > 10:
             pad = int(math.ceil(sharp_sigma * 3)) + 4
+            if strokes:
+                has_lama = any(str(st.get("mode", "")) == "lama" for st in strokes)
+                max_r = max((int(math.ceil(float(st.get("radius", 30.0)))) for st in strokes), default=0)
+                pad = max(pad, max_r * 2 + (220 if has_lama else 160))
             px1, py1 = max(0, x1 - pad), max(0, y1 - pad)
             px2, py2 = min(w, x2 + pad), min(h, y2 + pad)
             sub = img[py1:py2, px1:px2]

@@ -10,6 +10,7 @@ import os
 import sys
 import json
 import math
+import importlib
 from PyQt5.QtCore import Qt, QEvent, QObject, QTimer, QSize, pyqtSignal
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (
@@ -243,6 +244,17 @@ class MeasurementItemRow(QFrame):
         lay.addWidget(self._btn_edit)
         lay.addWidget(self._btn_del)
         self.apply_theme()
+
+    def update_row(self, idx, label, value_text, selected, item_visible):
+        self.idx = idx
+        self._lbl_name.setText(label)
+        self._lbl_val.setText(value_text)
+        vis = bool(item_visible)
+        if self._selected != bool(selected) or self._item_visible != vis:
+            self._selected = bool(selected)
+            self._item_visible = vis
+            self._btn_vis.setToolTip("隐藏此项" if vis else "显示此项")
+            self.apply_theme()
 
     def apply_theme(self):
         t = theme.current
@@ -754,6 +766,12 @@ class InspectorPanel(QFrame):
         self._lbl_er_mode = QLabel("模式")
         self.combo_eraser_mode = QComboBox()
         self.combo_eraser_mode.addItem("智能修补", "inpaint")
+        try:
+            ai_mod = importlib.import_module("ai_inpaint")
+            if ai_mod.is_lama_available():
+                self.combo_eraser_mode.addItem("AI 修补", "lama")
+        except Exception:
+            pass
         self.combo_eraser_mode.addItem("纯色覆盖", "color")
         self.combo_eraser_mode.currentIndexChanged.connect(self._on_eraser_opts_user)
         er_mode_row.addWidget(self._lbl_er_mode)
@@ -1174,19 +1192,21 @@ class InspectorPanel(QFrame):
             t_show = a["text"] if a["text"] else "(无文字)"
             return (t_show[:9] + "…") if len(t_show) > 10 else t_show
 
-        # Fast in-place update when rows, titles, selection, and visibility match (zero flicker while 8-handle resizing!)
-        if (
-            self._annotations
-            and len(self._annot_rows) == len(self._annotations)
-            and all(
-                rw._lbl_name.text() == _row_title(a)
-                and rw._selected == (i == self._selected_annot_idx)
-                and rw._item_visible == a.get("visible", True)
-                for i, (rw, a) in enumerate(zip(self._annot_rows, self._annotations))
-            )
-        ):
+        kind_tag = {"text": "文字", "number": "数字", "letter": "字母", "arrow": "箭头"}
+
+        # Always update existing rows in-place when count matches so double-click on unselected rows works!
+        if self._annotations and len(self._annot_rows) == len(self._annotations):
+            for idx, (rw, a) in enumerate(zip(self._annot_rows, self._annotations)):
+                k_lbl = kind_tag.get(a["kind"], "标注")
+                rw.update_row(
+                    idx, _row_title(a), k_lbl,
+                    selected=(idx == self._selected_annot_idx),
+                    item_visible=a.get("visible", True),
+                )
             if 0 <= self._selected_annot_idx < len(self._annotations):
                 self.sync_selected_annotation(self._annotations[self._selected_annot_idx])
+            else:
+                self.sync_selected_annotation(None)
             return
 
         for rw in self._annot_rows:
@@ -1226,8 +1246,8 @@ class InspectorPanel(QFrame):
 
     def _on_annot_row_clicked(self, idx):
         self._selected_annot_idx = idx
-        self.select_annotation_requested.emit(idx)
         self.update_annotations(self._annotations, idx)
+        self.select_annotation_requested.emit(idx)
         self.activate_tool_requested.emit("annotate")
 
     def _on_annot_row_edit(self, idx):
@@ -1302,6 +1322,10 @@ class InspectorPanel(QFrame):
         else:
             self._guide_timer.stop()
             self.level_guide_changed.emit(False)
+            if abs(self.spin_angle.value()) <= 1e-3:
+                self.btn_rot_reset.setEnabled(False)
+                self.angle_changed.emit(0.0)
+                return
         self.spin_angle.setValue(val)
 
     def _on_angle_spin_changed(self, val):
@@ -1330,21 +1354,15 @@ class InspectorPanel(QFrame):
 
         um_per_px = float(self.spin_um.value())
 
-        # Fast in-place update when row count, labels, visibility, and selection match (zero flicker while dragging!)
-        if (
-            self._measurements
-            and len(self._meas_rows) == len(self._measurements)
-            and all(
-                rw._lbl_name.text() == m["label"]
-                and rw._selected == (i == self._selected_meas_idx)
-                and rw._item_visible == m.get("visible", True)
-                for i, (rw, m) in enumerate(zip(self._meas_rows, self._measurements))
-            )
-        ):
-            for rw, m in zip(self._meas_rows, self._measurements):
+        # Always update existing rows in-place when count matches so double-click on unselected rows & name-toggle sync work!
+        if self._measurements and len(self._meas_rows) == len(self._measurements):
+            for idx, (rw, m) in enumerate(zip(self._meas_rows, self._measurements)):
                 d_px = math.hypot(m["x2"] - m["x1"], m["y2"] - m["y1"])
-                rw._lbl_val.setText(
-                    format_length_um(d_px * um_per_px, ascii_only=False) if um_per_px > 0 else f"{d_px:.1f} px"
+                val_txt = format_length_um(d_px * um_per_px, ascii_only=False) if um_per_px > 0 else f"{d_px:.1f} px"
+                rw.update_row(
+                    idx, m["label"], val_txt,
+                    selected=(idx == self._selected_meas_idx),
+                    item_visible=m.get("visible", True),
                 )
             if 0 <= self._selected_meas_idx < len(self._measurements):
                 self.sync_selected_measurement(self._measurements[self._selected_meas_idx])
@@ -1385,8 +1403,8 @@ class InspectorPanel(QFrame):
 
     def _on_meas_row_clicked(self, idx):
         self._selected_meas_idx = idx
-        self.select_measurement_requested.emit(idx)
         self.update_measurements(self._measurements, idx)
+        self.select_measurement_requested.emit(idx)
         self.activate_tool_requested.emit("measure")
 
     def _on_meas_row_rename(self, idx):
@@ -1512,7 +1530,7 @@ class InspectorPanel(QFrame):
             lbl.setStyleSheet(f"color: {t['TEXT_SECONDARY']}; font-size: 12px;")
         for box in (self._meas_box, self._annot_box):
             box.setStyleSheet(
-                f"QFrame {{ background-color: {t['BG_SURFACE']}; border: 1px solid {t['BORDER_HAIRLINE']}; border-radius: 6px; }}"
+                f"QFrame {{ background-color: {t['BG_SURFACE']}; border: 1px solid {t['BORDER_HAIRLINE']}; border-radius: {r_box}; }}"
             )
         for empty_lbl in (self._lbl_meas_empty, self._lbl_annot_empty):
             empty_lbl.setStyleSheet(

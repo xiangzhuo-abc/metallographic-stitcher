@@ -145,7 +145,7 @@ class MainWindow(QMainWindow):
         self._is_running = False
         self._theme_mode = "cow"
         self._tool_mode = "pan"
-        self._compact_toolbar = False
+        self._compact_toolbar = None
 
         self._init_ui()
         # Prevent buttons, toggles, combos & sliders from stealing Spacebar/Arrow keyboard focus
@@ -394,11 +394,13 @@ class MainWindow(QMainWindow):
         zb.setSpacing(2)
 
         self.btn_zoom_out = self._make_tool_btn("", "缩小", 28)
+        self.btn_zoom_out.setProperty("compact", "true")
         self.btn_zoom_out.clicked.connect(lambda: self.canvas.zoom_out())
         self.btn_zoom_100 = self._make_tool_btn("100%", "1:1 像素比例")
         self.btn_zoom_100.setObjectName("Zoom100Btn")
         self.btn_zoom_100.clicked.connect(lambda: self.canvas.zoom_100())
         self.btn_zoom_in = self._make_tool_btn("", "放大", 28)
+        self.btn_zoom_in.setProperty("compact", "true")
         self.btn_zoom_in.clicked.connect(lambda: self.canvas.zoom_in())
         self.btn_fit = self._make_tool_btn("适应", "适应窗口")
         self.btn_fit.clicked.connect(lambda: self.canvas.fit_to_window())
@@ -537,14 +539,14 @@ class MainWindow(QMainWindow):
         self.inspector.level_guide_changed.connect(self.canvas.set_show_level_guide)
         self.inspector.measurement_options_changed.connect(self.canvas.set_measurement_options)
         self.inspector.show_measurements_changed.connect(self.canvas.set_show_measurements)
-        self.inspector.select_measurement_requested.connect(self.canvas.select_measurement)
+        self.inspector.select_measurement_requested.connect(self._on_inspector_select_measurement)
         self.inspector.toggle_measurement_visible_requested.connect(self.canvas.toggle_measurement_visible)
         self.inspector.delete_measurement_requested.connect(self.canvas.delete_measurement)
         self.inspector.rename_measurement_requested.connect(self.canvas.rename_measurement)
         self.inspector.clear_measurements_requested.connect(self.canvas.clear_measurements)
         self.inspector.annotation_options_changed.connect(self.canvas.set_annotation_options)
         self.inspector.show_annotations_changed.connect(self.canvas.set_show_annotations)
-        self.inspector.select_annotation_requested.connect(self.canvas.select_annotation)
+        self.inspector.select_annotation_requested.connect(self._on_inspector_select_annotation)
         self.inspector.toggle_annotation_visible_requested.connect(self.canvas.toggle_annotation_visible)
         self.inspector.edit_annotation_requested.connect(self.canvas.edit_annotation_text)
         self.inspector.delete_annotation_requested.connect(self.canvas.delete_annotation)
@@ -619,6 +621,9 @@ class MainWindow(QMainWindow):
             self._compact_toolbar = want_compact
             for btn, full_text in self._responsive_buttons:
                 btn.setText("" if want_compact else full_text)
+                btn.setProperty("compact", "true" if want_compact else "false")
+                btn.style().unpolish(btn)
+                btn.style().polish(btn)
                 if want_compact:
                     btn.setFixedWidth(30 if btn.objectName() == "ToolBtn" else 34)
                 else:
@@ -694,11 +699,21 @@ class MainWindow(QMainWindow):
         if idx >= 0:
             self.canvas.set_measurement_options(*self.inspector.measurement_options(), apply_to_selected=False)
 
+    def _on_inspector_select_measurement(self, idx):
+        self.canvas.select_measurement(idx)
+        if idx >= 0:
+            self.canvas.set_measurement_options(*self.inspector.measurement_options(), apply_to_selected=False)
+
     def _on_annotations_changed(self, annot_list):
         self.inspector.update_annotations(annot_list, selected_idx=self.canvas.selected_annotation())
 
     def _on_annotation_selected(self, idx):
         self.inspector.update_annotations(self.canvas.annotations(), selected_idx=idx)
+        if idx >= 0:
+            self.canvas.set_annotation_options(*self.inspector.annotation_options(), apply_to_selected=False)
+
+    def _on_inspector_select_annotation(self, idx):
+        self.canvas.select_annotation(idx)
         if idx >= 0:
             self.canvas.set_annotation_options(*self.inspector.annotation_options(), apply_to_selected=False)
 
@@ -712,11 +727,17 @@ class MainWindow(QMainWindow):
     def _on_scale_bar_moved(self, custom_pos):
         self.inspector.update_scale_bar_custom_pos(custom_pos)
 
+    def _safe_startfile(self, path):
+        try:
+            os.startfile(path)
+        except OSError as e:
+            QMessageBox.warning(self, "无法打开", f"无法用系统默认程序打开：\n{path}\n\n{e}")
+
     def _on_open_tile_file(self, tile_name):
         if 0 <= self.selected_idx < len(self.folders):
             full_tile = os.path.join(self.folders[self.selected_idx], tile_name)
             if os.path.isfile(full_tile):
-                os.startfile(full_tile)
+                self._safe_startfile(full_tile)
 
     def _is_stitching(self):
         return bool(self.worker and self.worker.isRunning())
@@ -1161,8 +1182,11 @@ class MainWindow(QMainWindow):
                 last_single_idx = len(self.rows) - 1
         if added > 0 and last_single_idx >= 0:
             self.on_select_row(last_single_idx)
-        elif added == 0 and dup > 0:
-            QMessageBox.information(self, "已在队列中", "所选图片已经存在于当前队列中。")
+        elif added == 0:
+            if dup > 0:
+                QMessageBox.information(self, "已在队列中", "所选图片已经存在于当前队列中。")
+            else:
+                QMessageBox.information(self, "格式不支持", "所选文件不是受支持的图像格式。")
 
     def on_remove_row(self, idx):
         if self._is_busy():
@@ -1260,6 +1284,8 @@ class MainWindow(QMainWindow):
             self.inspector.update_crop(None)
             self.inspector.update_measurements([])
             self.inspector.update_annotations([])
+            self.inspector.set_show_measurements_ui(True)
+            self.inspector.set_show_annotations_ui(True)
             self.inspector.update_eraser_count(0)
             self.inspector.update_scale_bar_custom_pos(None)
             self._set_viewport_tools_enabled(False)
@@ -1357,6 +1383,7 @@ class MainWindow(QMainWindow):
             f"background-color: {t['ACCENT_AMBER'] if running else t['SEMANTIC_OK']}; border-radius: 3px;"
         )
         self._engine_lbl.setText("拼接中" if running else "就绪")
+        self.inspector.btn_export.setEnabled((not running) and self.canvas.has_image())
         self._logo_box.set_busy(running)
 
     # ==================== WORKER CALLBACKS ====================
@@ -1429,7 +1456,7 @@ class MainWindow(QMainWindow):
             self.inspector.set_show_measurements_ui(True)
             self.inspector.set_show_annotations_ui(True)
         self.canvas.set_show_level_guide(False)
-        self.canvas.set_scale_bar(*self.inspector.scale_bar_values())
+        self.canvas.set_scale_bar(*self.inspector.scale_bar_values(), preserve_custom_pos=True)
         self.canvas.set_measurement_options(*self.inspector.measurement_options(), apply_to_selected=False)
         self.canvas.set_annotation_options(*self.inspector.annotation_options(), apply_to_selected=False)
         self.canvas.set_eraser_options(*self.inspector.eraser_options())
@@ -1474,11 +1501,18 @@ class MainWindow(QMainWindow):
         }
         all_filters = ";;".join(filter_map.values())
         init_filter = filter_map.get(ext, filter_map["jpg"])
-        dst_path, _ = QFileDialog.getSaveFileName(
+        dst_path, selected_filter = QFileDialog.getSaveFileName(
             self, "导出高清编辑图", default_name, all_filters, init_filter
         )
         if not dst_path:
             return
+        if os.path.splitext(dst_path)[1].lower() not in IMAGE_EXTS:
+            if "png" in selected_filter.lower():
+                dst_path += ".png"
+            elif "tif" in selected_filter.lower():
+                dst_path += ".tif"
+            else:
+                dst_path += ".jpg"
 
         b, c, s = self.inspector.adjustment_values()
         show_sb, um_px, bar_um, bar_pos, bar_style, bar_color = self.inspector.scale_bar_values()
@@ -1540,7 +1574,7 @@ class MainWindow(QMainWindow):
             QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes
         )
         if ret == QMessageBox.Yes and os.path.isfile(dst_path):
-            os.startfile(dst_path)
+            self._safe_startfile(dst_path)
 
     def _on_export_failed(self, err):
         self._restore_after_export()
@@ -1551,7 +1585,7 @@ class MainWindow(QMainWindow):
         if self.selected_idx in self.results:
             path = self.results[self.selected_idx]["full_path"]
             if os.path.isfile(path):
-                os.startfile(path)
+                self._safe_startfile(path)
 
     def on_open_output_dir(self):
         out_dir = self.edit_out.text().strip()
@@ -1561,7 +1595,7 @@ class MainWindow(QMainWindow):
             first = next(iter(self.results.values()))
             out_dir = os.path.dirname(first["full_path"])
         if out_dir and os.path.isdir(out_dir):
-            os.startfile(out_dir)
+            self._safe_startfile(out_dir)
 
 
 def main():
