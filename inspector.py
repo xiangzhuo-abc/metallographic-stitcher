@@ -324,6 +324,7 @@ class InspectorPanel(QFrame):
     eraser_eyedropper_requested = pyqtSignal()
     eraser_undo_requested = pyqtSignal()
     eraser_clear_requested = pyqtSignal()
+    ai_model_download_requested = pyqtSignal()
     # Crop & export
     crop_aspect_changed = pyqtSignal(float)                     # 0.0 = free, else w/h
     auto_valid_crop_requested = pyqtSignal()
@@ -768,12 +769,13 @@ class InspectorPanel(QFrame):
         self.combo_eraser_mode.addItem("智能修补", "inpaint")
         try:
             ai_mod = importlib.import_module("ai_inpaint")
-            if ai_mod.is_lama_available():
+            can_ai = ai_mod.can_use_ai_eraser() if hasattr(ai_mod, "can_use_ai_eraser") else ai_mod.has_ai_runtime()
+            if can_ai:
                 self.combo_eraser_mode.addItem("AI 修补", "lama")
         except Exception:
             pass
         self.combo_eraser_mode.addItem("纯色覆盖", "color")
-        self.combo_eraser_mode.currentIndexChanged.connect(self._on_eraser_opts_user)
+        self.combo_eraser_mode.currentIndexChanged.connect(self._on_eraser_mode_user)
         er_mode_row.addWidget(self._lbl_er_mode)
         er_mode_row.addWidget(self.combo_eraser_mode, 1)
         s_er.addLayout(er_mode_row)
@@ -1259,11 +1261,37 @@ class InspectorPanel(QFrame):
                     self.edit_annotation_requested.emit(idx, new_t.strip())
 
     # ---- Eraser ----
+    def _on_eraser_mode_user(self, *_):
+        if self._syncing:
+            return
+        mode = str(self.combo_eraser_mode.currentData() or "inpaint")
+        self._er_color_widget.setVisible(mode == "color")
+        if mode == "lama":
+            try:
+                ai_mod = importlib.import_module("ai_inpaint")
+                if ai_mod.needs_model_download():
+                    self.ai_model_download_requested.emit()
+                    return
+                if hasattr(ai_mod, "warmup_model_async") and ai_mod.is_lama_model_ready():
+                    ai_mod.warmup_model_async()
+            except Exception:
+                pass
+        self._emit_eraser_options()
+        self.activate_tool_requested.emit("eraser")
+
     def _on_eraser_opts_user(self, *_):
         if self._syncing:
             return
         self._emit_eraser_options()
         self.activate_tool_requested.emit("eraser")
+
+    def revert_eraser_to_inpaint(self):
+        idx = self.combo_eraser_mode.findData("inpaint")
+        if idx >= 0:
+            self._syncing = True
+            self.combo_eraser_mode.setCurrentIndex(idx)
+            self._syncing = False
+        self._emit_eraser_options()
 
     def _emit_eraser_options(self, *_):
         mode = str(self.combo_eraser_mode.currentData() or "inpaint")
@@ -1433,6 +1461,7 @@ class InspectorPanel(QFrame):
         self.adjustments_changed.emit(b, c, s)
 
     def set_adjustments_ui(self, b, c, s):
+        self._adj_timer.stop()
         self.sl_bright.blockSignals(True)
         self.sl_contrast.blockSignals(True)
         self.sl_sharp.blockSignals(True)

@@ -5,6 +5,19 @@ import os
 import sys
 import json
 import traceback
+
+# Preload modern MSVC runtime before PyQt5/OpenCV on Windows dev mode to avoid DLL conflict
+if sys.platform.startswith("win") and "PyQt5" not in sys.modules and not getattr(sys, "frozen", False):
+    import ctypes
+    _sys32 = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+    for _dll in ("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll"):
+        _dp = os.path.join(_sys32, _dll)
+        if os.path.isfile(_dp):
+            try:
+                ctypes.WinDLL(_dp)
+            except Exception:
+                pass
+
 from PIL import Image
 from PyQt5.QtCore import Qt, QEvent, QThread, QTimer, pyqtSignal, QSize, QPropertyAnimation, QEasingCurve
 from PyQt5.QtGui import QIcon, QPixmap
@@ -569,6 +582,7 @@ class MainWindow(QMainWindow):
         self.inspector.eraser_eyedropper_requested.connect(lambda: self.set_tool_mode("eyedropper", auto_open_inspector=False))
         self.inspector.eraser_undo_requested.connect(self.canvas.undo_last_eraser)
         self.inspector.eraser_clear_requested.connect(self.canvas.clear_eraser_strokes)
+        self.inspector.ai_model_download_requested.connect(self._on_request_ai_model_download)
         self.inspector.crop_aspect_changed.connect(self.canvas.set_crop_aspect)
         self.inspector.auto_valid_crop_requested.connect(self._on_auto_valid_crop)
         self.inspector.clear_crop_requested.connect(self.canvas.clear_crop)
@@ -738,6 +752,29 @@ class MainWindow(QMainWindow):
         self.inspector.set_eraser_picked_color(hex_color)
         self.set_tool_mode("eraser", auto_open_inspector=False)
 
+    def _on_request_ai_model_download(self):
+        if self._is_busy():
+            self.inspector.revert_eraser_to_inpaint()
+            return
+        try:
+            import importlib
+            ai_mod = importlib.import_module("ai_inpaint")
+            if ai_mod.needs_model_download():
+                ai_mod.open_model_download_dialog(parent=self)
+            if ai_mod.is_lama_model_ready():
+                if hasattr(ai_mod, "warmup_model_async"):
+                    ai_mod.warmup_model_async()
+                self.inspector._emit_eraser_options()
+                self._on_auto_activate_tool("eraser")
+            else:
+                self.inspector.revert_eraser_to_inpaint()
+                if self._tool_mode == "eyedropper":
+                    self.set_tool_mode("eraser", auto_open_inspector=False)
+        except Exception:
+            self.inspector.revert_eraser_to_inpaint()
+            if self._tool_mode == "eyedropper":
+                self.set_tool_mode("eraser", auto_open_inspector=False)
+
     def _on_scale_bar_moved(self, custom_pos):
         self.inspector.update_scale_bar_custom_pos(custom_pos)
 
@@ -828,6 +865,9 @@ class MainWindow(QMainWindow):
         return isinstance(fw, (QLineEdit,)) or (fw is not None and fw.inherits("QAbstractSpinBox"))
 
     def keyPressEvent(self, event):
+        if self._is_exporting():
+            event.ignore()
+            return
         if event.key() == Qt.Key_Escape:
             self.canvas.setFocus()
             if not self.canvas.cancel_active_draw():
@@ -1358,7 +1398,7 @@ class MainWindow(QMainWindow):
                 self.edit_states[key] = self.canvas.export_state()
 
     def on_select_row(self, idx):
-        if not (0 <= idx < len(self.rows)):
+        if self._is_exporting() or not (0 <= idx < len(self.rows)):
             return
         if self.selected_idx != idx:
             self._save_current_edit_state()
@@ -1470,6 +1510,7 @@ class MainWindow(QMainWindow):
         self.sw_crop.setEnabled(not running)
         self.edit_out.setEnabled(not running)
         self.btn_browse_out.setEnabled(not running)
+        self.inspector.combo_eraser_mode.setEnabled(not running)
         self._engine_dot.setStyleSheet(
             f"background-color: {t['ACCENT_AMBER'] if running else t['SEMANTIC_OK']}; border-radius: 3px;"
         )
@@ -1635,6 +1676,13 @@ class MainWindow(QMainWindow):
         self.drop_zone.setEnabled(False)
         self.btn_add_folder.setEnabled(False)
         self.btn_add_images.setEnabled(False)
+        self.canvas.setEnabled(False)
+        self.inspector.setEnabled(False)
+        self.inspector.combo_eraser_mode.setEnabled(False)
+        self._zoom_box.setEnabled(False)
+        self._mode_box.setEnabled(False)
+        self.edit_out.setEnabled(False)
+        self.btn_browse_out.setEnabled(False)
         self.progress_bar.setRange(0, 0)
         self.lbl_status.setText("正在烘焙导出高清编辑图")
         self._logo_box.set_busy(True)
@@ -1647,12 +1695,19 @@ class MainWindow(QMainWindow):
     def _restore_after_export(self):
         self._logo_box.set_busy(self._is_stitching())
         self.inspector.btn_export.setText("导出高清编辑图")
-        self.inspector.btn_export.setEnabled(self.canvas.has_image())
+        self.inspector.btn_export.setEnabled(self.canvas.has_image() and not self._is_stitching())
         self.btn_start.setEnabled(not self._is_stitching())
         self.btn_clear.setEnabled(len(self.folders) > 0 and not self._is_stitching())
         self.drop_zone.setEnabled(not self._is_stitching())
         self.btn_add_folder.setEnabled(not self._is_stitching())
         self.btn_add_images.setEnabled(not self._is_stitching())
+        self.canvas.setEnabled(True)
+        self.inspector.setEnabled(True)
+        self.inspector.combo_eraser_mode.setEnabled(not self._is_stitching())
+        self._zoom_box.setEnabled(True)
+        self._mode_box.setEnabled(True)
+        self.edit_out.setEnabled(not self._is_stitching())
+        self.btn_browse_out.setEnabled(not self._is_stitching())
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
 

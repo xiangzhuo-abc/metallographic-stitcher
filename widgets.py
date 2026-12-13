@@ -1545,7 +1545,14 @@ class OpticalCanvasWidget(QWidget):
                 self._full_size = self._base_full_size
             self._rot_clean_bgr = rot_img
             if self._eraser_strokes:
-                self._pre_adj_bgr = apply_eraser_strokes_on_bgr(rot_img, self._eraser_strokes, full_size=self._full_size)
+                has_lama = any(str(st.get("mode", "")) == "lama" for st in self._eraser_strokes)
+                if has_lama:
+                    QApplication.setOverrideCursor(Qt.WaitCursor)
+                try:
+                    self._pre_adj_bgr = apply_eraser_strokes_on_bgr(rot_img, self._eraser_strokes, full_size=self._full_size)
+                finally:
+                    if has_lama:
+                        QApplication.restoreOverrideCursor()
             else:
                 self._pre_adj_bgr = rot_img
 
@@ -2249,6 +2256,9 @@ class OpticalCanvasWidget(QWidget):
                     "points": pts,
                 }
                 if self._pre_adj_bgr is not None:
+                    is_lama = (self._eraser_submode == "lama")
+                    if is_lama:
+                        QApplication.setOverrideCursor(Qt.WaitCursor)
                     try:
                         next_bgr = apply_eraser_strokes_on_bgr(
                             self._pre_adj_bgr, [new_stroke], full_size=self._full_size
@@ -2256,6 +2266,9 @@ class OpticalCanvasWidget(QWidget):
                     except Exception:
                         self.update()
                         return
+                    finally:
+                        if is_lama:
+                            QApplication.restoreOverrideCursor()
                     self._pre_adj_bgr = next_bgr
                     self._eraser_strokes.append(new_stroke)
                     self._undo_stack.append(("eraser", uid))

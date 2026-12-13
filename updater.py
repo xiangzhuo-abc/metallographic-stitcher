@@ -28,7 +28,7 @@ from PyQt5.QtWidgets import (
 import theme
 
 APP_NAME = "金相显微拼图工作台"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 GITHUB_REPO = "xiangzhuo-abc/metallographic-stitcher"
 RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
