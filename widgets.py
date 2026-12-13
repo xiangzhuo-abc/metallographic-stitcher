@@ -239,6 +239,17 @@ def make_icon(name, color=None, size=16):
         p.drawEllipse(QPointF(6.2, 6.4), 0.9, 0.9)
         p.drawEllipse(QPointF(9.8, 6.4), 0.9, 0.9)
         p.drawEllipse(QPointF(8.0, 9.8), 0.9, 0.9)
+    elif name == "update":
+        # Clean download-to-tray icon (1.5px stroke)
+        p.drawLine(QPointF(8.0, 2.5), QPointF(8.0, 10.2))
+        p.drawLine(QPointF(5.2, 7.6), QPointF(8.0, 10.4))
+        p.drawLine(QPointF(10.8, 7.6), QPointF(8.0, 10.4))
+        path = QPainterPath()
+        path.moveTo(2.8, 10.5)
+        path.lineTo(2.8, 13.0)
+        path.lineTo(13.2, 13.0)
+        path.lineTo(13.2, 10.5)
+        p.drawPath(path)
 
     p.end()
     return QIcon(pm)

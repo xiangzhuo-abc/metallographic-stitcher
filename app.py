@@ -6,7 +6,7 @@ import sys
 import json
 import traceback
 from PIL import Image
-from PyQt5.QtCore import Qt, QEvent, QThread, pyqtSignal, QSize, QPropertyAnimation, QEasingCurve
+from PyQt5.QtCore import Qt, QEvent, QThread, QTimer, pyqtSignal, QSize, QPropertyAnimation, QEasingCurve
 from PyQt5.QtGui import QIcon, QPixmap
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QFrame, QLabel, QPushButton,
@@ -23,6 +23,7 @@ from widgets import (
     DropZoneWidget, SpecimenRowWidget, OpticalCanvasWidget
 )
 from inspector import InspectorPanel
+from updater import APP_VERSION, UpdateCheckWorker, UpdateDialog, load_ignored_version
 
 Image.MAX_IMAGE_PIXELS = None
 
@@ -146,6 +147,9 @@ class MainWindow(QMainWindow):
         self._theme_mode = "cow"
         self._tool_mode = "pan"
         self._compact_toolbar = None
+        self._update_worker = None
+        self._pending_update = None
+        self._update_check_manual = False
 
         self._init_ui()
         # Prevent buttons, toggles, combos & sliders from stealing Spacebar/Arrow keyboard focus
@@ -153,6 +157,7 @@ class MainWindow(QMainWindow):
             w.setFocusPolicy(Qt.NoFocus)
         self.apply_theme("cow")
         self._update_toolbar_compactness()
+        QTimer.singleShot(2500, self._check_updates_silent)
 
     def _init_ui(self):
         central = QWidget()
@@ -477,6 +482,14 @@ class MainWindow(QMainWindow):
         self.btn_open_dir.setEnabled(False)
         self.btn_open_dir.clicked.connect(self.on_open_output_dir)
 
+        self.btn_update = QPushButton()
+        self.btn_update.setObjectName("ThemeBtn")
+        self.btn_update.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.btn_update.setIconSize(QSize(16, 16))
+        self.btn_update.setCursor(Qt.PointingHandCursor)
+        self.btn_update.setToolTip(f"检查更新 · v{APP_VERSION}")
+        self.btn_update.clicked.connect(self.on_check_updates_manual)
+
         self.btn_theme = QPushButton()
         self.btn_theme.setObjectName("ThemeBtn")
         self.btn_theme.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
@@ -502,6 +515,7 @@ class MainWindow(QMainWindow):
         tb.addWidget(self.btn_inspector)
         tb.addWidget(self.btn_open_img)
         tb.addWidget(self.btn_open_dir)
+        tb.addWidget(self.btn_update)
         tb.addWidget(self.btn_theme)
         rp.addWidget(topbar)
 
@@ -615,8 +629,8 @@ class MainWindow(QMainWindow):
     def _update_toolbar_compactness(self):
         """Auto-switch toolbar buttons between icon+text and crisp icon-only when narrow so buttons NEVER squish."""
         right_w = self.width() - 296
-        # Full icon+text toolbar with annotate + eraser needs ~1120px; fold cleanly below 1120px
-        want_compact = right_w < 1120
+        # Full icon+text toolbar with annotate + eraser + update needs ~1160px; fold cleanly below 1160px
+        want_compact = right_w < 1160
         if want_compact != self._compact_toolbar:
             self._compact_toolbar = want_compact
             for btn, full_text in self._responsive_buttons:
@@ -770,6 +784,8 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(self, "正在收尾写盘", "后台写盘尚未完全结束，请稍候片刻再关闭窗口。")
                 event.ignore()
                 return
+        if self._update_worker:
+            self._update_worker.cancel()
         event.accept()
 
     def _sync_grid_button_state(self):
@@ -916,6 +932,7 @@ class MainWindow(QMainWindow):
         self.btn_inspector.setIcon(make_icon("sliders", ink, 14))
         self.btn_open_img.setIcon(make_icon("external", ink, 14))
         self.btn_open_dir.setIcon(make_icon("folder_open", ink, 14))
+        self.btn_update.setIcon(make_icon("update", t["ACCENT_AMBER"] if self._pending_update else ink, 16))
 
         if mode == "cow":
             self.btn_theme.setIcon(make_icon("palette", t["ACCENT_AMBER"], 16))
@@ -940,6 +957,80 @@ class MainWindow(QMainWindow):
         self.inspector.apply_theme()
         for rw in self.rows:
             rw.apply_theme()
+
+    # ==================== IN-APP AUTO UPDATE ====================
+    def _start_update_check(self, manual):
+        if self._update_worker and self._update_worker.isRunning():
+            if manual:
+                self._update_check_manual = True
+                if not self._is_busy():
+                    self.lbl_status.setText("正在检查更新")
+            return
+        self._update_check_manual = bool(manual)
+        if manual and not self._is_busy():
+            self.lbl_status.setText("正在检查更新")
+        self._update_worker = UpdateCheckWorker(current_version=APP_VERSION)
+        self._update_worker.update_available.connect(self._on_update_available)
+        self._update_worker.up_to_date.connect(self._on_up_to_date)
+        self._update_worker.check_failed.connect(self._on_update_check_failed)
+        self._update_worker.start()
+
+    def _check_updates_silent(self):
+        self._start_update_check(manual=False)
+
+    def on_check_updates_manual(self):
+        if self._pending_update is not None:
+            self._open_update_dialog(self._pending_update)
+            return
+        self._start_update_check(manual=True)
+
+    def _refresh_update_button_badge(self):
+        t = theme.current
+        has_upd = self._pending_update is not None
+        self.btn_update.setProperty("has_update", "true" if has_upd else "false")
+        self.btn_update.style().unpolish(self.btn_update)
+        self.btn_update.style().polish(self.btn_update)
+        self.btn_update.setIcon(make_icon("update", t["ACCENT_AMBER"] if has_upd else t["TEXT_PRIMARY"], 16))
+        if has_upd:
+            self.btn_update.setToolTip(f"发现新版本 {self._pending_update.get('tag', '')} · 点击更新")
+        else:
+            self.btn_update.setToolTip(f"检查更新 · v{APP_VERSION}")
+
+    def _on_update_available(self, info):
+        tag = info.get("tag", "")
+        if not self._update_check_manual and tag and load_ignored_version() == tag:
+            return
+        self._pending_update = info
+        self._refresh_update_button_badge()
+        if not self._is_busy():
+            self.lbl_status.setText(f"发现新版本 {tag}")
+        if self._update_check_manual:
+            self._open_update_dialog(info)
+
+    def _on_up_to_date(self, latest_tag):
+        if self._update_check_manual:
+            if not self._is_busy():
+                self.lbl_status.setText("就绪")
+            QMessageBox.information(self, "已是最新版", f"当前 v{APP_VERSION} 已是最新版本。")
+
+    def _on_update_check_failed(self, err):
+        if self._update_check_manual:
+            if not self._is_busy():
+                self.lbl_status.setText("就绪")
+            QMessageBox.warning(self, "检查更新失败", f"无法连接 GitHub 获取最新版本：\n{err}")
+
+    def _open_update_dialog(self, info):
+        dlg = UpdateDialog(info, can_restart_cb=lambda: not self._is_busy(), parent=self)
+        ignored = []
+        dlg.ignored_requested.connect(lambda tag: ignored.append(tag))
+        dlg.restart_requested.connect(QApplication.instance().quit)
+        dlg.exec_()
+        dlg.deleteLater()
+        if ignored:
+            self._pending_update = None
+            self._refresh_update_button_badge()
+            if not self._is_busy():
+                self.lbl_status.setText("就绪")
 
     def _set_viewport_tools_enabled(self, enabled):
         for btn in (

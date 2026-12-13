@@ -391,6 +391,9 @@ def build_stylesheet(t=None):
         background-color: {t["BG_RAISED_HOVER"]};
         border-color: {t["BORDER_STRONG"]};
     }}
+    QPushButton#ThemeBtn[has_update="true"] {{
+        border: 1.5px solid {t["ACCENT_AMBER"]};
+    }}
 
     QLineEdit {{
         background-color: {t["BG_INPUT"]};
