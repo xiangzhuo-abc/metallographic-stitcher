@@ -17,6 +17,7 @@ import urllib.error
 
 import numpy as np
 import cv2
+from i18n import tr
 
 _APPDATA_ROOT = os.environ.get("APPDATA") or os.path.expanduser("~")
 MODEL_DIR = os.path.join(_APPDATA_ROOT, "金相显微拼图工作台", "models")
@@ -40,7 +41,7 @@ _WARMUP_RUNNING = False
 
 
 def _get_user_agent():
-    ver = "1.3.1"
+    ver = "2.0.0"
     up_mod = sys.modules.get("updater")
     if up_mod is not None:
         try:
@@ -196,7 +197,7 @@ def _ensure_model_locked():
         _MODEL = model
         return _BACKEND, _MODEL, _DEVICE, _OUTPUT_SCALE, _ONNX_INPUTS
 
-    raise RuntimeError("AI 修补模型尚未下载")
+    raise RuntimeError(tr("err.ai_no_model"))
 
 
 def _get_model():
@@ -257,7 +258,8 @@ def lama_inpaint_roi(roi_bgr, mask_u8):
         sw = min(512, max(16, int(round(rw * s))))
         sh = min(512, max(16, int(round(rh * s))))
         work_bgr = cv2.resize(bgr, (sw, sh), interpolation=cv2.INTER_AREA)
-        work_mask = cv2.resize(mask_u8, (sw, sh), interpolation=cv2.INTER_NEAREST)
+        # Use INTER_AREA > 0 so any downscaled pixel touching a masked pixel is strictly masked (zero bleed!)
+        work_mask = (cv2.resize(mask_u8, (sw, sh), interpolation=cv2.INTER_AREA) > 0).astype(np.uint8) * 255
         scaled = True
 
     wh, ww = work_bgr.shape[:2]
@@ -307,11 +309,50 @@ def lama_inpaint_roi(roi_bgr, mask_u8):
     out_bgr = cv2.cvtColor(out_np[:wh, :ww], cv2.COLOR_RGB2BGR)
 
     if scaled:
-        out_bgr = cv2.resize(out_bgr, (rw, rh), interpolation=cv2.INTER_LINEAR)
+        out_bgr = cv2.resize(out_bgr, (rw, rh), interpolation=cv2.INTER_CUBIC)
+        # Re-inject subtle micro-grain high-frequency texture from clean surrounding ring
+        # so upscaled full-res LaMa patches match natural optical microscope grain without blurring.
+        if max_side >= 720:
+            try:
+                ring_k = max(9, min(45, int(round(max_side * 0.025)) | 1))
+                k_el = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ring_k, ring_k))
+                ring_m = (cv2.dilate(mask_u8, k_el) > 0) & (mask_u8 == 0)
+                ry, rx = np.where(ring_m)
+                my, mx = np.where(mask_u8 > 0)
+                if len(ry) >= 64 and len(my) > 0:
+                    sigma = max(1.4, min(3.8, (max_side / 512.0) * 1.05))
+                    bgr_f = bgr.astype(np.float32)
+                    hf_src = bgr_f - cv2.GaussianBlur(bgr_f, (0, 0), sigma)
+                    ring_hf = hf_src[ry, rx]
+                    # Reject outlier edge/pore jumps so only pure optical grain is harvested
+                    mag = np.max(np.abs(ring_hf), axis=1)
+                    clean_idx = np.where(mag < 16.0)[0]
+                    if len(clean_idx) >= 32:
+                        clean_hf = ring_hf[clean_idx]
+                        rng = np.random.default_rng((rw * 73856093) ^ (rh * 19349663) ^ (len(my) * 83492791))
+                        sel = rng.integers(0, len(clean_hf), size=len(my))
+                        hf_patch = np.zeros((rh, rw, 3), dtype=np.float32)
+                        hf_patch[my, mx] = clean_hf[sel]
+                        hf_patch = cv2.GaussianBlur(hf_patch, (3, 3), 0.7) * 1.15
+                        fk = max(5, min(21, int(round(max_side * 0.012)) | 1))
+                        alpha = cv2.GaussianBlur((mask_u8 > 0).astype(np.float32), (fk, fk), 0)[:, :, None]
+                        out_bgr = np.clip(out_bgr.astype(np.float32) + hf_patch * alpha * 0.55, 0, 255).astype(np.uint8)
+            except Exception:
+                pass
 
-    # Strictly replace ONLY masked pixels (0% dirt bleed inside, 0% pixel modification outside)
-    hard = (mask_u8 > 0)[:, :, None]
-    res_bgr = np.where(hard, out_bgr, bgr)
+    # Edge-aware micro-feathering: smoothly dissolves patch seam on matching metallic background
+    # while keeping hard 0%-bleed cut along high-contrast pore/dirt edges!
+    m_bin_full = (mask_u8 > 0)
+    fk = max(5, min(17, int(round(max_side * 0.012)) | 1))
+    soft_in = cv2.GaussianBlur(m_bin_full.astype(np.float32), (fk, fk), 0)
+    # Only soften INSIDE the mask border (zero modification outside mask), and ONLY where diff < 32 (matching metal)
+    diff_max = np.max(np.abs(out_bgr.astype(np.float32) - bgr.astype(np.float32)), axis=2)
+    seam_safe = (diff_max < 32.0) & m_bin_full
+    alpha_blend = np.where(seam_safe, np.clip(soft_in * 1.4, 0.0, 1.0), m_bin_full.astype(np.float32))[:, :, None]
+    res_bgr = np.clip(
+        out_bgr.astype(np.float32) * alpha_blend + bgr.astype(np.float32) * (1.0 - alpha_blend),
+        0, 255,
+    ).astype(np.uint8)
 
     if orig_ndim == 2:
         return cv2.cvtColor(res_bgr, cv2.COLOR_BGR2GRAY)
@@ -338,7 +379,7 @@ def _is_safe_model_url(url):
 class _SafeModelRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if not _is_safe_model_url(newurl):
-            raise urllib.error.URLError("重定向目标协议不受支持")
+            raise urllib.error.URLError(tr("err.bad_redirect"))
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -392,22 +433,22 @@ def create_model_download_worker(urls=None, dest_path=LAMA_ONNX_PATH, expected_s
                 os.makedirs(os.path.dirname(dest_abs), exist_ok=True)
                 for url in self.urls:
                     if self._cancelled:
-                        raise InterruptedError("已取消下载")
+                        raise InterruptedError(tr("err.cancelled"))
                     try:
                         if not _is_safe_model_url(url):
-                            raise ValueError("不支持的下载地址协议")
+                            raise ValueError(tr("err.bad_url"))
                         req = urllib.request.Request(url, headers={"User-Agent": _get_user_agent()})
                         hasher = hashlib.sha256()
                         downloaded = 0
                         with _SAFE_MODEL_OPENER.open(req, timeout=self.timeout) as resp:
                             if not _is_safe_model_url(resp.geturl()):
-                                raise ValueError("重定向目标协议不受支持")
+                                raise ValueError(tr("err.bad_redirect"))
                             total = int(resp.headers.get("Content-Length") or 0)
                             last_emit = 0.0
                             with open(part_path, "wb") as f:
                                 while True:
                                     if self._cancelled:
-                                        raise InterruptedError("已取消下载")
+                                        raise InterruptedError(tr("err.cancelled"))
                                     chunk = resp.read(65536)
                                     if not chunk:
                                         break
@@ -422,13 +463,13 @@ def create_model_download_worker(urls=None, dest_path=LAMA_ONNX_PATH, expected_s
                                 self._safe_emit(self.progress, downloaded, total)
 
                         if self._cancelled:
-                            raise InterruptedError("已取消下载")
+                            raise InterruptedError(tr("err.cancelled"))
                         if total > 0 and downloaded != total:
-                            raise RuntimeError(f"模型下载不完整 ({downloaded}/{total} 字节)")
+                            raise RuntimeError(tr("err.dl_incomplete", done=downloaded, total=total))
                         if self.expected_sha256:
                             actual = hasher.hexdigest().lower()
                             if actual != self.expected_sha256:
-                                raise RuntimeError("模型 SHA-256 校验失败")
+                                raise RuntimeError(tr("err.ai_sha_fail"))
 
                         os.replace(part_path, dest_abs)
                         _reset_cached_model()
@@ -443,7 +484,7 @@ def create_model_download_worker(urls=None, dest_path=LAMA_ONNX_PATH, expected_s
                                 os.remove(part_path)
                         except Exception:
                             pass
-                raise RuntimeError(str(last_err or "模型下载失败"))
+                raise RuntimeError(str(last_err or tr("err.ai_dl_fail")))
             except Exception as e:
                 try:
                     if os.path.isfile(part_path):
@@ -460,6 +501,7 @@ def open_model_download_dialog(parent=None, urls=None, dest_path=LAMA_ONNX_PATH,
     from PyQt5.QtCore import Qt
     from PyQt5.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QProgressBar, QMessageBox
     import theme
+    from i18n import tr
 
     class _ModelDownloadDialog(QDialog):
         def __init__(self, q_parent=None):
@@ -468,7 +510,7 @@ def open_model_download_dialog(parent=None, urls=None, dest_path=LAMA_ONNX_PATH,
             self._closing = False
             self._succeeded = False
 
-            self.setWindowTitle("下载 AI 修补模型")
+            self.setWindowTitle(tr("ai.dl_title"))
             self.setMinimumWidth(400)
             self.setModal(True)
 
@@ -478,7 +520,7 @@ def open_model_download_dialog(parent=None, urls=None, dest_path=LAMA_ONNX_PATH,
 
             hdr = QHBoxLayout()
             hdr.setSpacing(8)
-            lbl_title = QLabel("LaMa 离线修补模型", self)
+            lbl_title = QLabel(tr("ai.dl_header"), self)
             lbl_title.setObjectName("BrandTitle")
             lbl_sz = QLabel(f"{LAMA_ONNX_SIZE / (1024 * 1024):.1f} MB", self)
             lbl_sz.setObjectName("MonoMeta")
@@ -503,14 +545,14 @@ def open_model_download_dialog(parent=None, urls=None, dest_path=LAMA_ONNX_PATH,
 
             btn_row = QHBoxLayout()
             btn_row.setSpacing(8)
-            self.btn_cancel = QPushButton("取消", self)
+            self.btn_cancel = QPushButton(tr("upd.cancel"), self)
             self.btn_cancel.setObjectName("SecondaryBtn")
             self.btn_cancel.setCursor(Qt.PointingHandCursor)
             self.btn_cancel.setAutoDefault(False)
             self.btn_cancel.setDefault(False)
             self.btn_cancel.clicked.connect(self.reject)
 
-            self.btn_start = QPushButton("开始下载", self)
+            self.btn_start = QPushButton(tr("ai.dl_start"), self)
             self.btn_start.setObjectName("PrimaryBtn")
             self.btn_start.setCursor(Qt.PointingHandCursor)
             self.btn_start.setAutoDefault(True)
@@ -535,7 +577,7 @@ def open_model_download_dialog(parent=None, urls=None, dest_path=LAMA_ONNX_PATH,
             self._progress.setVisible(True)
             self._progress.setRange(0, 0)
             self._lbl_prog.setVisible(True)
-            self._lbl_prog.setText("连接中")
+            self._lbl_prog.setText(tr("upd.connecting"))
 
             self._worker = create_model_download_worker(
                 urls=urls, dest_path=dest_path, expected_sha256=expected_sha256, parent=self
@@ -552,10 +594,10 @@ def open_model_download_dialog(parent=None, urls=None, dest_path=LAMA_ONNX_PATH,
                 pct = int(max(0, min(100, done * 100 // total)))
                 self._progress.setRange(0, 100)
                 self._progress.setValue(pct)
-                self._lbl_prog.setText(f"下载中 {pct}%  ({done / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MB)")
+                self._lbl_prog.setText(tr("upd.dl_pct", pct=pct, done=done / (1024 * 1024), total=total / (1024 * 1024)))
             else:
                 self._progress.setRange(0, 0)
-                self._lbl_prog.setText(f"下载中 {done / (1024 * 1024):.1f} MB")
+                self._lbl_prog.setText(tr("upd.dl_mb", done=done / (1024 * 1024)))
 
         def _on_finished(self, _path):
             if self._closing:
@@ -569,7 +611,7 @@ def open_model_download_dialog(parent=None, urls=None, dest_path=LAMA_ONNX_PATH,
             self.btn_start.setEnabled(True)
             self._progress.setVisible(False)
             self._lbl_prog.setText(err)
-            QMessageBox.warning(self, "下载失败", err)
+            QMessageBox.warning(self, tr("ai.dl_fail_title"), err)
 
         def reject(self):
             self._closing = True

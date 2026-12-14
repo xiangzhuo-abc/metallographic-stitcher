@@ -6,6 +6,7 @@ with SHA-256 verification, daemon thread workers, and safe Windows self-replacem
 import os
 import sys
 import re
+import time
 import json
 import glob
 import hashlib
@@ -26,9 +27,10 @@ from PyQt5.QtWidgets import (
 )
 
 import theme
+from i18n import tr
 
 APP_NAME = "金相显微拼图工作台"
-APP_VERSION = "1.3.1"
+APP_VERSION = "2.0.0"
 GITHUB_REPO = "xiangzhuo-abc/metallographic-stitcher"
 RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -100,7 +102,7 @@ def _is_safe_url(url):
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if not _is_safe_url(newurl):
-            raise urllib.error.URLError("重定向目标协议不受支持")
+            raise urllib.error.URLError(tr("err.bad_redirect"))
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -290,7 +292,7 @@ class UpdateCheckWorker(_DaemonWorkerBase):
     def _run(self):
         try:
             if not _is_safe_url(self.api_url):
-                raise ValueError("不支持的更新地址协议")
+                raise ValueError(tr("err.bad_url"))
             req = urllib.request.Request(
                 self.api_url,
                 headers={
@@ -300,7 +302,7 @@ class UpdateCheckWorker(_DaemonWorkerBase):
             )
             with _SAFE_OPENER.open(req, timeout=self.timeout) as resp:
                 if not _is_safe_url(resp.geturl()):
-                    raise ValueError("重定向目标协议不受支持")
+                    raise ValueError(tr("err.bad_redirect"))
                 payload = json.loads(resp.read().decode("utf-8"))
 
             if self._cancelled:
@@ -340,7 +342,7 @@ class UpdateDownloadWorker(_DaemonWorkerBase):
         part_path = self.dest_path + ".part"
         try:
             if not _is_safe_url(self.url):
-                raise ValueError("不支持的下载地址协议")
+                raise ValueError(tr("err.bad_url"))
             os.makedirs(os.path.dirname(self.dest_path), exist_ok=True)
             req = urllib.request.Request(
                 self.url,
@@ -348,32 +350,36 @@ class UpdateDownloadWorker(_DaemonWorkerBase):
             )
             hasher = hashlib.sha256()
             downloaded = 0
+            last_emit = 0.0
             with _SAFE_OPENER.open(req, timeout=self.timeout) as resp:
                 if not _is_safe_url(resp.geturl()):
-                    raise ValueError("重定向目标协议不受支持")
+                    raise ValueError(tr("err.bad_redirect"))
                 total = int(resp.headers.get("Content-Length") or 0)
                 with open(part_path, "wb") as f:
                     while True:
                         if self._cancelled:
-                            raise InterruptedError("已取消下载")
+                            raise InterruptedError(tr("err.cancelled"))
                         chunk = resp.read(65536)
                         if not chunk:
                             break
                         f.write(chunk)
                         hasher.update(chunk)
                         downloaded += len(chunk)
-                        self._safe_emit(self.progress, downloaded, total)
+                        now = time.monotonic()
+                        if now - last_emit >= 0.05 or (total > 0 and downloaded >= total):
+                            last_emit = now
+                            self._safe_emit(self.progress, downloaded, total)
 
             if self._cancelled:
-                raise InterruptedError("已取消下载")
+                raise InterruptedError(tr("err.cancelled"))
 
             if total > 0 and downloaded != total:
-                raise RuntimeError(f"下载不完整 ({downloaded}/{total} 字节)")
+                raise RuntimeError(tr("err.dl_incomplete", done=downloaded, total=total))
 
             if self.expected_sha256:
                 actual = hasher.hexdigest().lower()
                 if actual != self.expected_sha256:
-                    raise RuntimeError("安装包 SHA-256 校验失败")
+                    raise RuntimeError(tr("err.upd_sha_fail"))
 
             os.replace(part_path, self.dest_path)
             self._safe_emit(self.finished_ok, self.dest_path)
@@ -483,7 +489,7 @@ def launch_update_and_prepare_exit(downloaded_path, install_mode, target_exe=Non
                 names = zf.namelist()
             has_exe = any(os.path.basename(n.rstrip("/\\")).lower() == exe_name.lower() for n in names)
             if not has_exe:
-                raise RuntimeError(f"更新压缩包中未找到主程序：{exe_name}")
+                raise RuntimeError(tr("err.upd_no_exe", name=exe_name))
 
             extract_dir = os.path.join(staging, "extracted")
             lines.extend([
@@ -526,7 +532,7 @@ def launch_update_and_prepare_exit(downloaded_path, install_mode, target_exe=Non
                 "}",
             ])
         else:
-            raise RuntimeError(f"不支持的更新模式或安装包格式：{install_mode}")
+            raise RuntimeError(tr("err.upd_bad_mode", mode=install_mode))
 
         lines.append(f"Remove-Item -LiteralPath {_ps_quote(downloaded_path)} -Force -ErrorAction SilentlyContinue")
         if clean_dl_dir:
@@ -561,7 +567,7 @@ class UpdateDialog(QDialog):
         self._closing = False
         self._launched_update = False
 
-        self.setWindowTitle("发现新版本")
+        self.setWindowTitle(tr("upd.title"))
         self.setMinimumWidth(420)
         self.setModal(True)
 
@@ -614,22 +620,22 @@ class UpdateDialog(QDialog):
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
-        self.btn_ignore = QPushButton("忽略", self)
+        self.btn_ignore = QPushButton(tr("upd.ignore"), self)
         self.btn_ignore.setObjectName("GhostBtn")
         self.btn_ignore.setCursor(Qt.PointingHandCursor)
         self.btn_ignore.clicked.connect(self._on_ignore)
 
-        self.btn_web = QPushButton("网页下载", self)
+        self.btn_web = QPushButton(tr("upd.web"), self)
         self.btn_web.setObjectName("SecondaryBtn" if can_auto else "PrimaryBtn")
         self.btn_web.setCursor(Qt.PointingHandCursor)
         self.btn_web.clicked.connect(self._on_open_web)
 
-        self.btn_later = QPushButton("稍后", self)
+        self.btn_later = QPushButton(tr("upd.later"), self)
         self.btn_later.setObjectName("SecondaryBtn")
         self.btn_later.setCursor(Qt.PointingHandCursor)
         self.btn_later.clicked.connect(self._on_later_or_cancel)
 
-        self.btn_update = QPushButton("立即更新", self)
+        self.btn_update = QPushButton(tr("upd.now"), self)
         self.btn_update.setObjectName("PrimaryBtn")
         self.btn_update.setCursor(Qt.PointingHandCursor)
         self.btn_update.setVisible(can_auto)
@@ -679,7 +685,7 @@ class UpdateDialog(QDialog):
 
     def _on_start_update(self):
         if self.can_restart_cb and not self.can_restart_cb():
-            QMessageBox.information(self, "后台任务运行中", "请等待当前拼接或导出完成后再更新。")
+            QMessageBox.information(self, tr("upd.busy_title"), tr("upd.busy_body"))
             return
         asset = self.info.get("asset") or {}
         url = asset.get("url", "")
@@ -695,11 +701,11 @@ class UpdateDialog(QDialog):
         self._closing = False
         self.btn_update.setEnabled(False)
         self.btn_ignore.setEnabled(False)
-        self.btn_later.setText("取消")
+        self.btn_later.setText(tr("upd.cancel"))
         self._progress.setVisible(True)
         self._progress.setRange(0, 0)
         self._lbl_prog.setVisible(True)
-        self._lbl_prog.setText("连接中")
+        self._lbl_prog.setText(tr("upd.connecting"))
 
         self._dl_worker = UpdateDownloadWorker(
             url=url,
@@ -719,16 +725,16 @@ class UpdateDialog(QDialog):
             pct = int(max(0, min(100, done * 100 // total)))
             self._progress.setRange(0, 100)
             self._progress.setValue(pct)
-            self._lbl_prog.setText(f"下载中 {pct}%  ({done / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MB)")
+            self._lbl_prog.setText(tr("upd.dl_pct", pct=pct, done=done / (1024 * 1024), total=total / (1024 * 1024)))
         else:
             self._progress.setRange(0, 0)
-            self._lbl_prog.setText(f"下载中 {done / (1024 * 1024):.1f} MB")
+            self._lbl_prog.setText(tr("upd.dl_mb", done=done / (1024 * 1024)))
 
     def _on_dl_finished(self, local_path):
         if self._closing:
             self._cleanup_dl_dir()
             return
-        self._lbl_prog.setText("正在安装更新")
+        self._lbl_prog.setText(tr("upd.installing"))
         mode = self.info.get("install_mode", detect_install_mode())
         try:
             launch_update_and_prepare_exit(local_path, mode)
@@ -746,11 +752,11 @@ class UpdateDialog(QDialog):
         self.btn_update.setEnabled(True)
         self.btn_ignore.setEnabled(True)
         self.btn_later.setEnabled(True)
-        self.btn_later.setText("稍后")
+        self.btn_later.setText(tr("upd.later"))
         self._progress.setVisible(False)
         self._lbl_prog.setText(err)
-        if "取消" not in err:
-            QMessageBox.warning(self, "更新失败", f"{err}\n\n可点击「网页下载」手动获取最新版。")
+        if "取消" not in err and "cancel" not in err.lower():
+            QMessageBox.warning(self, tr("upd.fail_title"), err)
 
     def reject(self):
         self._closing = True

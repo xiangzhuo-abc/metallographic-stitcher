@@ -11,8 +11,8 @@ import sys
 import json
 import math
 import importlib
-from PyQt5.QtCore import Qt, QEvent, QObject, QTimer, QSize, pyqtSignal
-from PyQt5.QtGui import QColor
+from PyQt5.QtCore import Qt, QEvent, QObject, QTimer, QSize, QRectF, pyqtSignal
+from PyQt5.QtGui import QColor, QPainter, QPen, QPainterPath
 from PyQt5.QtWidgets import (
     QFrame, QWidget, QLabel, QPushButton, QComboBox, QDoubleSpinBox,
     QSlider, QScrollArea, QVBoxLayout, QHBoxLayout, QInputDialog,
@@ -20,17 +20,71 @@ from PyQt5.QtWidgets import (
 )
 
 import theme
+from i18n import tr, is_en, translate_preset_name, canonical_preset_key
 from widgets import ToggleSwitch, make_icon
 from stitch_core import format_length_um, normalize_measurement, normalize_annotation
+from analysis_core import measure_display_value
 
 PALETTE_SWATCHES = [
-    ("#141416", "纯黑"),
-    ("#FAFAFA", "纯白"),
-    ("#F5C518", "亮黄"),
-    ("#E53935", "警示红"),
-    ("#00C853", "青绿"),
-    ("#1E88E5", "钴蓝"),
+    ("#141416", "col.black"),
+    ("#FAFAFA", "col.white"),
+    ("#F5C518", "col.yellow"),
+    ("#E53935", "col.red"),
+    ("#00C853", "col.green"),
+    ("#1E88E5", "col.blue"),
 ]
+
+
+_COLOR_DIALOG_ZH_MAP = {
+    "basic colors": "基本颜色",
+    "custom colors": "自定义颜色",
+    "hue:": "色调：",
+    "sat:": "饱和度：",
+    "val:": "亮度：",
+    "red:": "红：",
+    "green:": "绿：",
+    "blue:": "蓝：",
+    "alpha channel:": "透明度：",
+    "html:": "色值：",
+    "pick screen color": "屏幕取色",
+    "add to custom colors": "添加到自定义颜色",
+    "ok": "确定",
+    "cancel": "取消",
+    "基本颜色(b)": "基本颜色",
+    "自定义颜色(c)": "自定义颜色",
+    "色调(e)：": "色调：",
+    "饱和度(s)：": "饱和度：",
+    "亮度(v)：": "亮度：",
+    "红色(r)：": "红：",
+    "绿色(g)：": "绿：",
+    "蓝色(u)：": "蓝：",
+    "alpha通道(a)：": "透明度：",
+    "添加到自定义颜色(a)": "添加到自定义颜色",
+}
+
+
+def _localize_color_dialog(dlg):
+    """Localize QColorDialog labels/buttons to active language regardless of Qt .qm bundling."""
+    if is_en():
+        return
+    for w in dlg.findChildren((QLabel, QPushButton)):
+        raw = w.text()
+        if not raw:
+            continue
+        key = raw.replace("&", "").strip().lower()
+        if key in _COLOR_DIALOG_ZH_MAP:
+            w.setText(_COLOR_DIALOG_ZH_MAP[key])
+
+
+def _localize_color_dialog_zh(dlg):
+    """Backward-compatible helper that forces Chinese localization on a QColorDialog."""
+    for w in dlg.findChildren((QLabel, QPushButton)):
+        raw = w.text()
+        if not raw:
+            continue
+        key = raw.replace("&", "").strip().lower()
+        if key in _COLOR_DIALOG_ZH_MAP:
+            w.setText(_COLOR_DIALOG_ZH_MAP[key])
 
 
 class ColorSwatchBar(QWidget):
@@ -47,25 +101,30 @@ class ColorSwatchBar(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(6)
 
-        for hex_c, tip in self._swatches:
+        for hex_c, tip_key in self._swatches:
             btn = QPushButton()
             btn.setFocusPolicy(Qt.NoFocus)
             btn.setFixedSize(20, 20)
             btn.setCursor(Qt.PointingHandCursor)
-            btn.setToolTip(f"{tip} ({hex_c})")
+            btn.setToolTip(f"{tr(tip_key)} ({hex_c})")
             btn.clicked.connect(lambda _=False, c=hex_c: self.set_color(c, emit=True))
             lay.addWidget(btn)
-            self._buttons.append((btn, hex_c.upper()))
+            self._buttons.append((btn, hex_c.upper(), tip_key))
 
         self._btn_custom = QPushButton("…")
         self._btn_custom.setFocusPolicy(Qt.NoFocus)
         self._btn_custom.setFixedSize(22, 20)
         self._btn_custom.setCursor(Qt.PointingHandCursor)
-        self._btn_custom.setToolTip("自定义颜色")
+        self._btn_custom.setToolTip(tr("ins.custom_color_tip"))
         self._btn_custom.clicked.connect(self._pick_custom)
         lay.addWidget(self._btn_custom)
         lay.addStretch()
         self.apply_theme()
+
+    def retranslate_ui(self):
+        for btn, hex_c, tip_key in self._buttons:
+            btn.setToolTip(f"{tr(tip_key)} ({hex_c})")
+        self._btn_custom.setToolTip(tr("ins.custom_color_tip"))
 
     def color(self):
         return self._color
@@ -79,14 +138,22 @@ class ColorSwatchBar(QWidget):
             self.color_changed.emit(self._color)
 
     def _pick_custom(self):
-        c = QColorDialog.getColor(QColor(self._color), self, "选择颜色")
-        if c.isValid():
-            self.set_color(c.name().upper(), emit=True)
+        dlg = QColorDialog(QColor(self._color), self)
+        dlg.setWindowTitle(tr("ins.pick_color"))
+        dlg.setOption(QColorDialog.DontUseNativeDialog, True)
+        _localize_color_dialog(dlg)
+        t = theme.current
+        dlg.setStyleSheet(theme.build_stylesheet(t))
+        theme.enable_windows_titlebar_theme(dlg.winId(), dark=t["is_dark"])
+        if dlg.exec_() == QDialog.Accepted:
+            c = dlg.currentColor()
+            if c.isValid():
+                self.set_color(c.name().upper(), emit=True)
 
     def apply_theme(self):
         t = theme.current
         in_presets = False
-        for btn, hex_c in self._buttons:
+        for btn, hex_c, _ in self._buttons:
             sel = (hex_c == self._color)
             if sel:
                 in_presets = True
@@ -127,17 +194,90 @@ def _h_line():
     return f
 
 
+class MiniHistogramWidget(QWidget):
+    """Compact 44px real-time luminance histogram (zero chrome clutter)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(44)
+        self._bins = [0.0] * 64
+        self.setToolTip(tr("ins.hist_tip"))
+
+    def retranslate_ui(self):
+        self.setToolTip(tr("ins.hist_tip"))
+
+    def set_bins(self, bins):
+        if bins and len(bins) >= 4:
+            self._bins = [max(0.0, min(1.0, float(v))) for v in bins]
+        else:
+            self._bins = [0.0] * 64
+        self.update()
+
+    def apply_theme(self):
+        self.update()
+
+    def paintEvent(self, event):
+        t = theme.current
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        w, h = float(self.width()), float(self.height())
+        r = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
+        p.setPen(QPen(QColor(t["BORDER_HAIRLINE"]), 1.0))
+        p.setBrush(QColor(t["BG_SURFACE"]))
+        p.drawRoundedRect(r, 5.0, 5.0)
+
+        n = len(self._bins)
+        if n > 1 and any(v > 0.0 for v in self._bins):
+            pad_x, pad_y = 4.0, 4.0
+            iw = max(1.0, w - pad_x * 2.0)
+            ih = max(1.0, h - pad_y * 2.0)
+            base_y = h - pad_y
+            path = QPainterPath()
+            path.moveTo(pad_x, base_y)
+            for i, v in enumerate(self._bins):
+                x = pad_x + (i / float(n - 1)) * iw
+                y = base_y - v * ih
+                path.lineTo(x, y)
+            path.lineTo(pad_x + iw, base_y)
+            path.closeSubpath()
+
+            fill_c = QColor(t["ACCENT_AMBER"])
+            fill_c.setAlpha(68)
+            p.setPen(Qt.NoPen)
+            p.setBrush(fill_c)
+            p.drawPath(path)
+
+            line_p = QPainterPath()
+            for i, v in enumerate(self._bins):
+                x = pad_x + (i / float(n - 1)) * iw
+                y = base_y - v * ih
+                if i == 0:
+                    line_p.moveTo(x, y)
+                else:
+                    line_p.lineTo(x, y)
+            p.setPen(QPen(QColor(t["ACCENT_AMBER"]), 1.2))
+            p.setBrush(Qt.NoBrush)
+            p.drawPath(line_p)
+        p.end()
+
+
 class ResettableSlider(QSlider):
     """QSlider that resets to its default value on double-click."""
+    reset_triggered = pyqtSignal()
 
     def __init__(self, orientation, default_val=0, parent=None):
         super().__init__(orientation, parent)
         self._default_val = default_val
-        self.setToolTip("双击滑块可单独还原该项")
+        self.setToolTip(tr("ins.slider_reset_tip"))
+
+    def retranslate_ui(self):
+        self.setToolTip(tr("ins.slider_reset_tip"))
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.LeftButton:
-            self.setValue(self._default_val)
+            if self.value() != self._default_val:
+                self.setValue(self._default_val)
+                self.reset_triggered.emit()
             event.accept()
             return
         super().mouseDoubleClickEvent(event)
@@ -148,12 +288,12 @@ class CalibrationDialog(QDialog):
 
     def __init__(self, dist_px, line_label, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("按测距线标定")
+        self.setWindowTitle(tr("cal.title"))
         self.setFixedWidth(320)
         lay = QVBoxLayout(self)
         lay.setSpacing(10)
 
-        info = QLabel(f"当前参考线「{line_label}」长度：{dist_px:.1f} px\n请输入该线段的实际物理长度：")
+        info = QLabel(f"{line_label} · {dist_px:.1f} px")
         info.setWordWrap(True)
         lay.addWidget(info)
 
@@ -168,14 +308,22 @@ class CalibrationDialog(QDialog):
         row.addWidget(self.combo_unit)
         lay.addLayout(row)
 
-        self.chk_remove = QCheckBox("标定完成后自动移除该参考线")
+        self.chk_remove = QCheckBox(tr("cal.remove_ref"))
         self.chk_remove.setChecked(True)
         lay.addWidget(self.chk_remove)
 
         btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        if btns.button(QDialogButtonBox.Ok):
+            btns.button(QDialogButtonBox.Ok).setText(tr("dlg.ok"))
+        if btns.button(QDialogButtonBox.Cancel):
+            btns.button(QDialogButtonBox.Cancel).setText(tr("dlg.cancel"))
         btns.accepted.connect(self.accept)
         btns.rejected.connect(self.reject)
         lay.addWidget(btns)
+
+        t = theme.current
+        self.setStyleSheet(theme.build_stylesheet(t))
+        theme.enable_windows_titlebar_theme(self.winId(), dark=t["is_dark"])
 
     def physical_um(self):
         v = float(self.spin_val.value())
@@ -205,7 +353,7 @@ class MeasurementItemRow(QFrame):
         self._item_visible = bool(item_visible)
         self.setCursor(Qt.PointingHandCursor)
         self.setFixedHeight(26)
-        self.setToolTip("单击选中以修改样式/颜色，双击或点右侧图标重命名")
+        self.setToolTip(tr("ins.item_row_tip"))
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(6, 0, 4, 0)
@@ -220,7 +368,7 @@ class MeasurementItemRow(QFrame):
         self._btn_vis.setFixedSize(18, 18)
         self._btn_vis.setIconSize(QSize(12, 12))
         self._btn_vis.setCursor(Qt.PointingHandCursor)
-        self._btn_vis.setToolTip("隐藏此项" if self._item_visible else "显示此项")
+        self._btn_vis.setToolTip(tr("ins.item_hide_tip") if self._item_visible else tr("ins.item_show_tip"))
         self._btn_vis.clicked.connect(lambda: self.toggle_visible_requested.emit(self.idx))
 
         self._btn_edit = QPushButton()
@@ -228,14 +376,14 @@ class MeasurementItemRow(QFrame):
         self._btn_edit.setFixedSize(18, 18)
         self._btn_edit.setIconSize(QSize(11, 11))
         self._btn_edit.setCursor(Qt.PointingHandCursor)
-        self._btn_edit.setToolTip("重命名 / 编辑文字")
+        self._btn_edit.setToolTip(tr("ins.item_edit_tip"))
         self._btn_edit.clicked.connect(lambda: self.rename_requested.emit(self.idx))
 
         self._btn_del = QPushButton("×")
         self._btn_del.setFocusPolicy(Qt.NoFocus)
         self._btn_del.setFixedSize(18, 18)
         self._btn_del.setCursor(Qt.PointingHandCursor)
-        self._btn_del.setToolTip("删除此项")
+        self._btn_del.setToolTip(tr("ins.item_del_tip"))
         self._btn_del.clicked.connect(lambda: self.delete_requested.emit(self.idx))
 
         lay.addWidget(self._lbl_name)
@@ -245,6 +393,12 @@ class MeasurementItemRow(QFrame):
         lay.addWidget(self._btn_del)
         self.apply_theme()
 
+    def retranslate_ui(self):
+        self.setToolTip(tr("ins.item_row_tip"))
+        self._btn_vis.setToolTip(tr("ins.item_hide_tip") if self._item_visible else tr("ins.item_show_tip"))
+        self._btn_edit.setToolTip(tr("ins.item_edit_tip"))
+        self._btn_del.setToolTip(tr("ins.item_del_tip"))
+
     def update_row(self, idx, label, value_text, selected, item_visible):
         self.idx = idx
         self._lbl_name.setText(label)
@@ -253,7 +407,7 @@ class MeasurementItemRow(QFrame):
         if self._selected != bool(selected) or self._item_visible != vis:
             self._selected = bool(selected)
             self._item_visible = vis
-            self._btn_vis.setToolTip("隐藏此项" if vis else "显示此项")
+            self._btn_vis.setToolTip(tr("ins.item_hide_tip") if vis else tr("ins.item_show_tip"))
             self.apply_theme()
 
     def apply_theme(self):
@@ -299,11 +453,14 @@ class InspectorPanel(QFrame):
     activate_tool_requested = pyqtSignal(str)                   # auto-switch canvas tool on user panel interaction
     scale_bar_changed = pyqtSignal(bool, float, int, str, str, str)  # show, um_per_px, bar_um, pos, style, color
     scale_bar_reset_pos_requested = pyqtSignal()
-    adjustments_changed = pyqtSignal(int, float, float)         # brightness, contrast, sharpness
+    adjustments_changed = pyqtSignal(int, float, float, bool, float)  # brightness, contrast, sharpness, auto_wb, clahe
+    adjustments_committed = pyqtSignal()                        # fires when slider drag/reset completes
     compare_original_changed = pyqtSignal(bool)
+    split_compare_changed = pyqtSignal(bool)
     angle_changed = pyqtSignal(float)                           # absolute rotation deg
     level_guide_changed = pyqtSignal(bool)
     # Measurement signals
+    measurement_kind_changed = pyqtSignal(str)                  # line | angle | circle | polygon
     measurement_options_changed = pyqtSignal(str, str, float, bool)  # color, style, width, show_name
     show_measurements_changed = pyqtSignal(bool)
     select_measurement_requested = pyqtSignal(int)
@@ -311,8 +468,15 @@ class InspectorPanel(QFrame):
     delete_measurement_requested = pyqtSignal(int)
     rename_measurement_requested = pyqtSignal(int, str)
     clear_measurements_requested = pyqtSignal()
+    copy_measurements_requested = pyqtSignal()
+    export_measurements_csv_requested = pyqtSignal()
+    # Phase / porosity analysis signals
+    phase_analysis_changed = pyqtSignal(bool, str, object)      # enabled, mode, threshold_or_None
+    phase_otsu_requested = pyqtSignal()
     # Annotation signals
-    annotation_options_changed = pyqtSignal(str, str, float, bool, str, float, float, float)  # kind, color, font_scale, bg, arrow_style, line_width, sx, sy
+    annotation_options_changed = pyqtSignal(str, str, float, bool, str, float, float, float, str)  # kind, color, font_scale, bg, arrow_style, line_width, sx, sy, font_weight
+    option_drag_started = pyqtSignal()
+    option_drag_finished = pyqtSignal()
     show_annotations_changed = pyqtSignal(bool)
     select_annotation_requested = pyqtSignal(int)
     toggle_annotation_visible_requested = pyqtSignal(int)
@@ -330,12 +494,13 @@ class InspectorPanel(QFrame):
     auto_valid_crop_requested = pyqtSignal()
     clear_crop_requested = pyqtSignal()
     export_requested = pyqtSignal()
+    batch_export_requested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("InspectorPanel")
         self.setMinimumWidth(0)
-        self.setMaximumWidth(268)
+        self.setMaximumWidth(292)
         self._wheel_guard = _WheelGuard(self)
         self._presets = self._load_presets()
         self._last_custom_um = 0.90
@@ -353,6 +518,12 @@ class InspectorPanel(QFrame):
         self._adj_timer.setInterval(30)
         self._adj_timer.timeout.connect(self._emit_adjustments)
 
+        # 350ms commit timer so non-drag slider edits (groove click / arrow keys) record clean undo steps
+        self._adj_commit_timer = QTimer(self)
+        self._adj_commit_timer.setSingleShot(True)
+        self._adj_commit_timer.setInterval(350)
+        self._adj_commit_timer.timeout.connect(self._on_slider_committed)
+
         # Auto-hide leveling crosshair guide 1.5s after user finishes nudging angle
         self._guide_timer = QTimer(self)
         self._guide_timer.setSingleShot(True)
@@ -361,6 +532,7 @@ class InspectorPanel(QFrame):
 
         self._init_ui()
         self.apply_theme()
+        self.retranslate_ui()
 
     def _load_presets(self):
         data = dict(DEFAULT_PRESETS)
@@ -370,7 +542,16 @@ class InspectorPanel(QFrame):
                     with open(fp, "r", encoding="utf-8") as f:
                         saved = json.load(f)
                     if isinstance(saved, dict):
-                        data.update({k: float(v) for k, v in saved.items()})
+                        for k, v in saved.items():
+                            ck = canonical_preset_key(k)
+                            if not ck:
+                                continue
+                            try:
+                                fv = float(v)
+                                if math.isfinite(fv) and fv >= 0.0:
+                                    data[ck] = fv
+                            except (TypeError, ValueError):
+                                continue
                 except Exception:
                     pass
         return data
@@ -381,7 +562,7 @@ class InspectorPanel(QFrame):
             with open(PRESETS_FILE, "w", encoding="utf-8") as f:
                 json.dump(self._presets, f, ensure_ascii=False, indent=2)
         except Exception as e:
-            QMessageBox.warning(self, "保存预设失败", f"无法写入物镜预设文件：\n{e}")
+            QMessageBox.warning(self, tr("cal.save_err_title"), tr("cal.save_err_msg", err=e))
 
     def _init_ui(self):
         root = QVBoxLayout(self)
@@ -393,24 +574,26 @@ class InspectorPanel(QFrame):
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         container = QWidget()
         lay = QVBoxLayout(container)
-        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setContentsMargins(12, 14, 12, 14)
         lay.setSpacing(14)
 
         # ===== 1. 标定与比例尺 =====
         s1 = QVBoxLayout()
         s1.setSpacing(8)
-        lbl1 = QLabel("标定与比例尺")
-        lbl1.setObjectName("SectionLabel")
-        s1.addWidget(lbl1)
+        self._sec_cal = QLabel(tr("ins.sec_cal"))
+        self._sec_cal.setObjectName("SectionLabel")
+        s1.addWidget(self._sec_cal)
 
         p_row = QHBoxLayout()
         p_row.setSpacing(6)
-        self._lbl_obj = QLabel("物镜")
+        self._lbl_obj = QLabel(tr("ins.obj"))
         self.combo_preset = QComboBox()
         for k in self._presets:
-            self.combo_preset.addItem(k)
-        self.combo_preset.setCurrentText("5X 物镜")
-        self.combo_preset.currentTextChanged.connect(self._on_preset_changed)
+            self.combo_preset.addItem(translate_preset_name(k), k)
+        idx_5x = self.combo_preset.findData("5X 物镜")
+        if idx_5x >= 0:
+            self.combo_preset.setCurrentIndex(idx_5x)
+        self.combo_preset.currentIndexChanged.connect(self._on_preset_changed)
 
         self.btn_save_preset = QPushButton("保存")
         self.btn_save_preset.setObjectName("SecondaryBtn")
@@ -509,16 +692,48 @@ class InspectorPanel(QFrame):
         s2 = QVBoxLayout()
         s2.setSpacing(8)
         hdr2 = QHBoxLayout()
-        lbl2 = QLabel("测距")
-        lbl2.setObjectName("SectionLabel")
+        hdr2.setSpacing(4)
+        self._sec_meas = QLabel(tr("ins.sec_meas"))
+        self._sec_meas.setObjectName("SectionLabel")
+        self.btn_copy_meas = QPushButton("复制")
+        self.btn_copy_meas.setObjectName("GhostBtn")
+        self.btn_copy_meas.setCursor(Qt.PointingHandCursor)
+        self.btn_copy_meas.setToolTip("复制测量数据表到剪贴板，可直接粘贴至 Excel")
+        self.btn_copy_meas.setEnabled(False)
+        self.btn_copy_meas.clicked.connect(self.copy_measurements_requested.emit)
+        self.btn_csv_meas = QPushButton("CSV")
+        self.btn_csv_meas.setObjectName("GhostBtn")
+        self.btn_csv_meas.setCursor(Qt.PointingHandCursor)
+        self.btn_csv_meas.setToolTip("导出测量明细与统计汇总为 CSV 表格")
+        self.btn_csv_meas.setEnabled(False)
+        self.btn_csv_meas.clicked.connect(self.export_measurements_csv_requested.emit)
         self.btn_clear_meas = QPushButton("清空")
         self.btn_clear_meas.setObjectName("GhostBtn")
         self.btn_clear_meas.setCursor(Qt.PointingHandCursor)
         self.btn_clear_meas.clicked.connect(self.clear_measurements_requested.emit)
-        hdr2.addWidget(lbl2)
+        hdr2.addWidget(self._sec_meas)
         hdr2.addStretch()
+        hdr2.addWidget(self.btn_copy_meas)
+        hdr2.addWidget(self.btn_csv_meas)
         hdr2.addWidget(self.btn_clear_meas)
         s2.addLayout(hdr2)
+
+        m_kind_row = QHBoxLayout()
+        m_kind_row.setSpacing(6)
+        self._lbl_m_kind = QLabel("形态")
+        self.combo_meas_kind = QComboBox()
+        for label, val in [
+            ("直线", "line"),
+            ("角度", "angle"),
+            ("圆直径", "circle"),
+            ("多边形面积", "polygon"),
+        ]:
+            self.combo_meas_kind.addItem(label, val)
+        self.combo_meas_kind.setToolTip("直线：拖拽或两点；角度：依次点三点；圆：圆心拖半径；多边形：逐点点击、双击或右键闭合")
+        self.combo_meas_kind.currentIndexChanged.connect(self._on_meas_kind_user)
+        m_kind_row.addWidget(self._lbl_m_kind)
+        m_kind_row.addWidget(self.combo_meas_kind, 1)
+        s2.addLayout(m_kind_row)
 
         show_m_row = QHBoxLayout()
         self._lbl_show_m = QLabel("显示")
@@ -557,12 +772,12 @@ class InspectorPanel(QFrame):
         self.meas_color_bar = ColorSwatchBar(
             "#B8661B",
             swatches=[
-                ("#B8661B", "琥珀橙"),
-                ("#FAFAFA", "纯白"),
-                ("#141416", "纯黑"),
-                ("#F5C518", "亮黄"),
-                ("#E53935", "警示红"),
-                ("#00C853", "青绿"),
+                ("#B8661B", "col.amber"),
+                ("#FAFAFA", "col.white"),
+                ("#141416", "col.black"),
+                ("#F5C518", "col.yellow"),
+                ("#E53935", "col.red"),
+                ("#00C853", "col.green"),
             ],
         )
         self.meas_color_bar.color_changed.connect(self._on_meas_opts_user)
@@ -577,6 +792,8 @@ class InspectorPanel(QFrame):
         self.sl_meas_width.setRange(50, 220)
         self.sl_meas_width.setValue(100)
         self.sl_meas_width.valueChanged.connect(self._on_meas_opts_user)
+        self.sl_meas_width.sliderPressed.connect(self.option_drag_started.emit)
+        self.sl_meas_width.sliderReleased.connect(self.option_drag_finished.emit)
         self._val_meas_width = QLabel("1.0×")
         m_w_row.addWidget(self._lbl_m_width)
         m_w_row.addWidget(self.sl_meas_width, 1)
@@ -599,21 +816,21 @@ class InspectorPanel(QFrame):
         s_ann = QVBoxLayout()
         s_ann.setSpacing(8)
         hdr_ann = QHBoxLayout()
-        lbl_ann = QLabel("标注")
-        lbl_ann.setObjectName("SectionLabel")
-        self.btn_clear_annot = QPushButton("清空")
+        self._sec_annot = QLabel(tr("ins.sec_annot"))
+        self._sec_annot.setObjectName("SectionLabel")
+        self.btn_clear_annot = QPushButton(tr("sb.clear"))
         self.btn_clear_annot.setObjectName("GhostBtn")
         self.btn_clear_annot.setCursor(Qt.PointingHandCursor)
         self.btn_clear_annot.setEnabled(False)
         self.btn_clear_annot.clicked.connect(self.clear_annotations_requested.emit)
-        hdr_ann.addWidget(lbl_ann)
+        hdr_ann.addWidget(self._sec_annot)
         hdr_ann.addStretch()
         hdr_ann.addWidget(self.btn_clear_annot)
         s_ann.addLayout(hdr_ann)
 
         ann_top = QHBoxLayout()
         ann_top.setSpacing(6)
-        self._lbl_ann_kind = QLabel("样式")
+        self._lbl_ann_kind = QLabel("类型")
         self.combo_annot_kind = QComboBox()
         for label, val in [
             ("文字", "text"),
@@ -654,6 +871,8 @@ class InspectorPanel(QFrame):
         self.sl_annot_lw.setRange(50, 220)
         self.sl_annot_lw.setValue(100)
         self.sl_annot_lw.valueChanged.connect(self._on_annot_opts_user)
+        self.sl_annot_lw.sliderPressed.connect(self.option_drag_started.emit)
+        self.sl_annot_lw.sliderReleased.connect(self.option_drag_finished.emit)
         self._val_annot_lw = QLabel("1.0×")
         ao_w_row.addWidget(self._lbl_arrow_lw)
         ao_w_row.addWidget(self.sl_annot_lw, 1)
@@ -671,13 +890,31 @@ class InspectorPanel(QFrame):
         ann_col_row.addWidget(self.annot_color_bar, 1)
         s_ann.addLayout(ann_col_row)
 
+        ann_fw_row = QHBoxLayout()
+        ann_fw_row.setSpacing(6)
+        self._lbl_ann_fw = QLabel("字重")
+        self.combo_annot_weight = QComboBox()
+        for label, val in [
+            ("细体", "light"),
+            ("常规", "normal"),
+            ("粗体", "bold"),
+        ]:
+            self.combo_annot_weight.addItem(label, val)
+        self.combo_annot_weight.setCurrentIndex(1)
+        self.combo_annot_weight.currentIndexChanged.connect(self._on_annot_opts_user)
+        ann_fw_row.addWidget(self._lbl_ann_fw)
+        ann_fw_row.addWidget(self.combo_annot_weight, 1)
+        s_ann.addLayout(ann_fw_row)
+
         ann_size_row = QHBoxLayout()
         ann_size_row.setSpacing(6)
         self._lbl_ann_size = QLabel("等比")
         self.sl_annot_size = ResettableSlider(Qt.Horizontal, default_val=100)
-        self.sl_annot_size.setRange(40, 350)
+        self.sl_annot_size.setRange(40, 400)
         self.sl_annot_size.setValue(100)
         self.sl_annot_size.valueChanged.connect(self._on_annot_opts_user)
+        self.sl_annot_size.sliderPressed.connect(self.option_drag_started.emit)
+        self.sl_annot_size.sliderReleased.connect(self.option_drag_finished.emit)
         self._val_annot_size = QLabel("1.0×")
         ann_size_row.addWidget(self._lbl_ann_size)
         ann_size_row.addWidget(self.sl_annot_size, 1)
@@ -688,9 +925,11 @@ class InspectorPanel(QFrame):
         ann_sx_row.setSpacing(6)
         self._lbl_ann_sx = QLabel("横宽")
         self.sl_annot_sx = ResettableSlider(Qt.Horizontal, default_val=100)
-        self.sl_annot_sx.setRange(30, 300)
+        self.sl_annot_sx.setRange(30, 400)
         self.sl_annot_sx.setValue(100)
         self.sl_annot_sx.valueChanged.connect(self._on_annot_opts_user)
+        self.sl_annot_sx.sliderPressed.connect(self.option_drag_started.emit)
+        self.sl_annot_sx.sliderReleased.connect(self.option_drag_finished.emit)
         self._val_annot_sx = QLabel("1.0×")
         ann_sx_row.addWidget(self._lbl_ann_sx)
         ann_sx_row.addWidget(self.sl_annot_sx, 1)
@@ -701,9 +940,11 @@ class InspectorPanel(QFrame):
         ann_sy_row.setSpacing(6)
         self._lbl_ann_sy = QLabel("纵高")
         self.sl_annot_sy = ResettableSlider(Qt.Horizontal, default_val=100)
-        self.sl_annot_sy.setRange(30, 300)
+        self.sl_annot_sy.setRange(30, 400)
         self.sl_annot_sy.setValue(100)
         self.sl_annot_sy.valueChanged.connect(self._on_annot_opts_user)
+        self.sl_annot_sy.sliderPressed.connect(self.option_drag_started.emit)
+        self.sl_annot_sy.sliderReleased.connect(self.option_drag_finished.emit)
         self._val_annot_sy = QLabel("1.0×")
         ann_sy_row.addWidget(self._lbl_ann_sy)
         ann_sy_row.addWidget(self.sl_annot_sy, 1)
@@ -740,21 +981,21 @@ class InspectorPanel(QFrame):
         s_er = QVBoxLayout()
         s_er.setSpacing(8)
         hdr_er = QHBoxLayout()
-        lbl_er = QLabel("橡皮擦")
-        lbl_er.setObjectName("SectionLabel")
+        self._sec_eraser = QLabel(tr("ins.sec_eraser"))
+        self._sec_eraser.setObjectName("SectionLabel")
         self._lbl_eraser_count = QLabel("")
         self._lbl_eraser_count.setVisible(False)
-        self.btn_undo_eraser = QPushButton("撤销")
+        self.btn_undo_eraser = QPushButton(tr("ins.undo"))
         self.btn_undo_eraser.setObjectName("GhostBtn")
         self.btn_undo_eraser.setCursor(Qt.PointingHandCursor)
         self.btn_undo_eraser.setEnabled(False)
         self.btn_undo_eraser.clicked.connect(self.eraser_undo_requested.emit)
-        self.btn_clear_eraser = QPushButton("清空")
+        self.btn_clear_eraser = QPushButton(tr("sb.clear"))
         self.btn_clear_eraser.setObjectName("GhostBtn")
         self.btn_clear_eraser.setCursor(Qt.PointingHandCursor)
         self.btn_clear_eraser.setEnabled(False)
         self.btn_clear_eraser.clicked.connect(self.eraser_clear_requested.emit)
-        hdr_er.addWidget(lbl_er)
+        hdr_er.addWidget(self._sec_eraser)
         hdr_er.addSpacing(4)
         hdr_er.addWidget(self._lbl_eraser_count)
         hdr_er.addStretch()
@@ -799,7 +1040,7 @@ class InspectorPanel(QFrame):
         er_col_lay.setSpacing(4)
         self.eraser_color_bar = ColorSwatchBar(
             "#FFFFFF",
-            swatches=[("#FFFFFF", "纯白"), ("#000000", "纯黑"), ("#C8C8C8", "浅灰"), ("#808080", "中灰")],
+            swatches=[("#FFFFFF", "col.white"), ("#000000", "col.black"), ("#C8C8C8", "col.lgray"), ("#808080", "col.mgray")],
         )
         self.eraser_color_bar.color_changed.connect(self._on_eraser_opts_user)
         self.btn_eyedropper = QPushButton("吸管")
@@ -819,9 +1060,9 @@ class InspectorPanel(QFrame):
         # ===== 3. 旋转校直与框选 =====
         s2b = QVBoxLayout()
         s2b.setSpacing(8)
-        lbl2b = QLabel("旋转与框选")
-        lbl2b.setObjectName("SectionLabel")
-        s2b.addWidget(lbl2b)
+        self._sec_rot_crop = QLabel(tr("ins.sec_rot_crop"))
+        self._sec_rot_crop.setObjectName("SectionLabel")
+        s2b.addWidget(self._sec_rot_crop)
 
         ang_row = QHBoxLayout()
         ang_row.setSpacing(4)
@@ -915,10 +1156,20 @@ class InspectorPanel(QFrame):
         s3 = QVBoxLayout()
         s3.setSpacing(8)
         hdr3 = QHBoxLayout()
-        lbl3 = QLabel("画面微调")
-        lbl3.setObjectName("SectionLabel")
+        hdr3.setSpacing(4)
+        self._sec_tone = QLabel(tr("ins.sec_tone"))
+        self._sec_tone.setObjectName("SectionLabel")
 
-        self.btn_compare = QPushButton("按住对比")
+        self.btn_split_compare = QPushButton("分屏")
+        self.btn_split_compare.setObjectName("ToolBtn")
+        self.btn_split_compare.setFixedHeight(24)
+        self.btn_split_compare.setCheckable(True)
+        self.btn_split_compare.setIconSize(QSize(13, 13))
+        self.btn_split_compare.setToolTip("开启左右拖拽分屏，实时对比原图与当前效果")
+        self.btn_split_compare.setCursor(Qt.PointingHandCursor)
+        self.btn_split_compare.toggled.connect(self._on_split_compare_toggled)
+
+        self.btn_compare = QPushButton("对比")
         self.btn_compare.setObjectName("SecondaryBtn")
         self.btn_compare.setFixedHeight(24)
         self.btn_compare.setToolTip("按住查看未调色原图，松开恢复当前微调")
@@ -929,22 +1180,105 @@ class InspectorPanel(QFrame):
         self.btn_reset_adj = QPushButton("还原")
         self.btn_reset_adj.setObjectName("GhostBtn")
         self.btn_reset_adj.setCursor(Qt.PointingHandCursor)
-        self.btn_reset_adj.clicked.connect(lambda: self.reset_adjustments(emit=True))
+        self.btn_reset_adj.clicked.connect(self._on_reset_adj_user)
 
-        hdr3.addWidget(lbl3)
+        hdr3.addWidget(self._sec_tone)
         hdr3.addStretch()
+        hdr3.addWidget(self.btn_split_compare)
         hdr3.addWidget(self.btn_compare)
         hdr3.addWidget(self.btn_reset_adj)
         s3.addLayout(hdr3)
 
-        self.sl_bright, self._val_bright, r_b = self._make_slider("亮度", -50, 50, 0)
-        self.sl_contrast, self._val_contrast, r_c = self._make_slider("对比度", 50, 200, 100)
-        self.sl_sharp, self._val_sharp, r_s = self._make_slider("锐度", 0, 200, 0)
+        self.mini_hist = MiniHistogramWidget()
+        s3.addWidget(self.mini_hist)
+
+        wb_row = QHBoxLayout()
+        self._lbl_wb = QLabel("白平衡")
+        self._lbl_wb.setToolTip("自动校正显微镜光源偏色")
+        self.sw_auto_wb = ToggleSwitch(checked=False)
+        self.sw_auto_wb.setToolTip("自动校正显微镜光源偏色")
+        self.sw_auto_wb.toggled.connect(self._on_wb_toggled)
+        wb_row.addWidget(self._lbl_wb)
+        wb_row.addStretch()
+        wb_row.addWidget(self.sw_auto_wb)
+        s3.addLayout(wb_row)
+
+        self.sl_bright, self._val_bright, r_b, self._lbl_bright = self._make_slider(tr("ins.bright"), -50, 50, 0)
+        self.sl_contrast, self._val_contrast, r_c, self._lbl_contrast = self._make_slider(tr("ins.contrast"), 50, 200, 100)
+        self.sl_sharp, self._val_sharp, r_s, self._lbl_sharp = self._make_slider(tr("ins.sharp"), 0, 200, 0)
+        self.sl_clahe, self._val_clahe, r_cl, self._lbl_clahe = self._make_slider(tr("ins.clahe"), 0, 100, 0)
+        self.sl_clahe.setToolTip("LAB 空间局部对比度增强，凸显晶界与析出相（双击还原）")
         s3.addLayout(r_b)
         s3.addLayout(r_c)
         s3.addLayout(r_s)
+        s3.addLayout(r_cl)
 
         lay.addLayout(s3)
+        lay.addWidget(_h_line())
+
+        # ===== 5. 相占比 / 孔隙率分析 =====
+        s4 = QVBoxLayout()
+        s4.setSpacing(8)
+        hdr4 = QHBoxLayout()
+        self._sec_phase = QLabel(tr("ins.sec_phase"))
+        self._sec_phase.setObjectName("SectionLabel")
+        self.sw_phase = ToggleSwitch(checked=False)
+        self.sw_phase.setToolTip(tr("ins.phase_tip"))
+        self.sw_phase.toggled.connect(self._on_phase_user)
+        hdr4.addWidget(self._sec_phase)
+        hdr4.addStretch()
+        hdr4.addWidget(self.sw_phase)
+        s4.addLayout(hdr4)
+
+        self._phase_body = QWidget()
+        pb_lay = QVBoxLayout(self._phase_body)
+        pb_lay.setContentsMargins(0, 2, 0, 0)
+        pb_lay.setSpacing(8)
+
+        ph_top = QHBoxLayout()
+        ph_top.setSpacing(6)
+        self.combo_phase_mode = QComboBox()
+        self.combo_phase_mode.addItem("暗相", "dark")
+        self.combo_phase_mode.addItem("亮相", "bright")
+        self.combo_phase_mode.setToolTip("暗相：气孔/石墨/黑相；亮相：高反光析出相")
+        self.combo_phase_mode.currentIndexChanged.connect(self._on_phase_user)
+        self.btn_phase_otsu = QPushButton("Otsu")
+        self.btn_phase_otsu.setObjectName("SecondaryBtn")
+        self.btn_phase_otsu.setFixedHeight(26)
+        self.btn_phase_otsu.setCursor(Qt.PointingHandCursor)
+        self.btn_phase_otsu.setToolTip("使用 Otsu 算法自动计算最佳分割阈值")
+        self.btn_phase_otsu.clicked.connect(self.phase_otsu_requested.emit)
+        ph_top.addWidget(self.combo_phase_mode, 1)
+        ph_top.addWidget(self.btn_phase_otsu)
+        pb_lay.addLayout(ph_top)
+
+        ph_sl_row = QHBoxLayout()
+        ph_sl_row.setSpacing(6)
+        self._lbl_ph_t = QLabel("阈值")
+        self.sl_phase_thresh = ResettableSlider(Qt.Horizontal, default_val=100)
+        self.sl_phase_thresh.setRange(0, 255)
+        self.sl_phase_thresh.setValue(100)
+        self.sl_phase_thresh.valueChanged.connect(self._on_phase_slider_user)
+        self._val_phase_thresh = QLabel("100")
+        ph_sl_row.addWidget(self._lbl_ph_t)
+        ph_sl_row.addWidget(self.sl_phase_thresh, 1)
+        ph_sl_row.addWidget(self._val_phase_thresh)
+        pb_lay.addLayout(ph_sl_row)
+
+        self._phase_card = QFrame()
+        pc_lay = QHBoxLayout(self._phase_card)
+        pc_lay.setContentsMargins(8, 6, 8, 6)
+        pc_lay.setSpacing(8)
+        self._lbl_phase_pct = QLabel("0.00%")
+        self._lbl_phase_meta = QLabel("0 个")
+        self._lbl_phase_meta.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        pc_lay.addWidget(self._lbl_phase_pct)
+        pc_lay.addWidget(self._lbl_phase_meta, 1)
+        pb_lay.addWidget(self._phase_card)
+
+        self._phase_body.setVisible(False)
+        s4.addWidget(self._phase_body)
+        lay.addLayout(s4)
         lay.addStretch()
 
         scroll.setWidget(container)
@@ -953,15 +1287,23 @@ class InspectorPanel(QFrame):
         # Pinned Export Footer
         root.addWidget(_h_line())
         exp_box = QWidget()
-        el = QVBoxLayout(exp_box)
+        el = QHBoxLayout(exp_box)
         el.setContentsMargins(16, 12, 16, 14)
-        el.setSpacing(0)
-        self.btn_export = QPushButton("导出高清编辑图")
+        el.setSpacing(8)
+        self.btn_batch = QPushButton("批量")
+        self.btn_batch.setObjectName("SecondaryBtn")
+        self.btn_batch.setFixedHeight(36)
+        self.btn_batch.setCursor(Qt.PointingHandCursor)
+        self.btn_batch.setToolTip("批量套用比例尺/增强参数并一键导出全部试样")
+        self.btn_batch.clicked.connect(self.batch_export_requested.emit)
+
+        self.btn_export = QPushButton("导出高清图")
         self.btn_export.setObjectName("PrimaryBtn")
         self.btn_export.setCursor(Qt.PointingHandCursor)
         self.btn_export.setToolTip("将校直、裁剪、比例尺、测距、标注与修补导出至全分辨率新文件")
         self.btn_export.clicked.connect(self.export_requested.emit)
-        el.addWidget(self.btn_export)
+        el.addWidget(self.btn_batch)
+        el.addWidget(self.btn_export, 1)
         root.addWidget(exp_box)
 
         # Install scroll-wheel guard on ALL combo boxes, spin boxes, and sliders so panel scrolling never hijacks values!
@@ -981,15 +1323,33 @@ class InspectorPanel(QFrame):
         sl.setRange(lo, hi)
         sl.setValue(init)
         sl.valueChanged.connect(self._on_slider_changed)
+        sl.sliderPressed.connect(self._adj_commit_timer.stop)
+        sl.sliderReleased.connect(self._on_slider_committed)
+        sl.reset_triggered.connect(self._on_slider_committed)
         col.addLayout(top)
         col.addWidget(sl)
-        return sl, val, col
+        return sl, val, col, lbl
 
     # ---- Calibration & Scale Bar ----
-    def _on_preset_changed(self, text):
+    def _current_preset_key(self):
+        d = self.combo_preset.currentData()
+        return str(d) if d else self.combo_preset.currentText()
+
+    def _select_preset_key(self, key):
+        ck = canonical_preset_key(key)
+        idx = self.combo_preset.findData(ck)
+        if idx < 0:
+            idx = self.combo_preset.findText(str(key or ""))
+        if idx >= 0:
+            self.combo_preset.setCurrentIndex(idx)
+            return True
+        return False
+
+    def _on_preset_changed(self, *_):
         if self._syncing:
             return
-        val = self._last_custom_um if text == "自定义" else self._presets.get(text, 0.0)
+        key = self._current_preset_key()
+        val = self._last_custom_um if key == "自定义" else self._presets.get(key, 0.0)
         self._syncing = True
         self.spin_um.setValue(val)
         self._syncing = False
@@ -1000,9 +1360,9 @@ class InspectorPanel(QFrame):
         if self._syncing:
             return
         self._last_custom_um = float(val)
-        if self.combo_preset.currentText() != "自定义":
+        if self._current_preset_key() != "自定义":
             self._syncing = True
-            self.combo_preset.setCurrentText("自定义")
+            self._select_preset_key("自定义")
             self._syncing = False
         self._emit_scale_bar()
         self.update_measurements(self._measurements, self._selected_meas_idx)
@@ -1010,36 +1370,44 @@ class InspectorPanel(QFrame):
     def _on_save_preset(self):
         cur_um = float(self.spin_um.value())
         if cur_um <= 0:
-            QMessageBox.warning(self, "无效标定值", "请先输入或标定一个大于 0 的 μm/px 数值。")
+            QMessageBox.warning(self, tr("cal.invalid_title"), tr("cal.invalid_msg"))
             return
-        default_name = self.combo_preset.currentText()
-        if default_name == "自定义":
-            default_name = "新物镜预设"
+        cur_key = self._current_preset_key()
+        default_name = tr("cal.save_default") if cur_key == "自定义" else translate_preset_name(cur_key)
         name, ok = QInputDialog.getText(
-            self, "保存物镜预设",
-            f"将当前标定值 ({cur_um:.5f} μm/px) 保存为预设名称：",
+            self, tr("cal.save_title"),
+            tr("cal.save_prompt"),
             text=default_name,
         )
-        if not ok or not name.strip() or name.strip() == "自定义":
+        if not ok or not name.strip():
             return
-        name = name.strip()
+        name = canonical_preset_key(name.strip())
+        if name == "自定义":
+            return
         self._presets[name] = cur_um
         self._save_presets()
         self._syncing = True
-        if self.combo_preset.findText(name) < 0:
-            self.combo_preset.addItem(name)
-        self.combo_preset.setCurrentText(name)
+        if self.combo_preset.findData(name) < 0:
+            self.combo_preset.addItem(translate_preset_name(name), name)
+        self._select_preset_key(name)
         self._syncing = False
 
     def _on_calibrate_from_line(self):
-        if not self._measurements:
-            QMessageBox.information(
-                self, "请先拉线",
-                "请先点击顶部「测距」工具，在画布上沿已知长度（如标定尺或试样厚度）画一条直线，再点击「拉线标定」。"
-            )
+        target_idx = -1
+        if 0 <= self._selected_meas_idx < len(self._measurements):
+            sel_m = normalize_measurement(self._measurements[self._selected_meas_idx], self._selected_meas_idx + 1)
+            if sel_m["kind"] == "line":
+                target_idx = self._selected_meas_idx
+        if target_idx < 0:
+            for i in range(len(self._measurements) - 1, -1, -1):
+                cand = normalize_measurement(self._measurements[i], i + 1)
+                if cand["kind"] == "line":
+                    target_idx = i
+                    break
+        if target_idx < 0:
+            QMessageBox.information(self, tr("cal.need_line_title"), tr("cal.need_line_msg"))
             return
-        idx = self._selected_meas_idx if (0 <= self._selected_meas_idx < len(self._measurements)) else (len(self._measurements) - 1)
-        m = normalize_measurement(self._measurements[idx], idx + 1)
+        m = normalize_measurement(self._measurements[target_idx], target_idx + 1)
         dist_px = math.hypot(m["x2"] - m["x1"], m["y2"] - m["y1"])
         if dist_px < 2.0:
             return
@@ -1050,9 +1418,11 @@ class InspectorPanel(QFrame):
                 self.spin_um.setValue(known_um / dist_px)
                 self.sw_scale.setChecked(True)
                 if dlg.chk_remove.isChecked():
-                    self.delete_measurement_requested.emit(idx)
+                    self.delete_measurement_requested.emit(target_idx)
 
     def _emit_scale_bar(self, *_):
+        if self._syncing:
+            return
         self.scale_bar_changed.emit(
             self.sw_scale.isChecked(),
             float(self.spin_um.value()),
@@ -1068,6 +1438,16 @@ class InspectorPanel(QFrame):
         self.btn_reset_sb_pos.setVisible(has_custom)
 
     # ---- Measurement Style & Sync ----
+    def _on_meas_kind_user(self, *_):
+        if self._syncing:
+            return
+        kind = str(self.combo_meas_kind.currentData() or "line")
+        self.measurement_kind_changed.emit(kind)
+        self.activate_tool_requested.emit("measure")
+
+    def measurement_kind(self):
+        return str(self.combo_meas_kind.currentData() or "line")
+
     def _on_meas_opts_user(self, *_):
         if self._syncing:
             return
@@ -1133,6 +1513,7 @@ class InspectorPanel(QFrame):
             lw,
             sx,
             sy,
+            str(self.combo_annot_weight.currentData() or "normal"),
         )
         self.activate_tool_requested.emit("annotate")
 
@@ -1146,6 +1527,7 @@ class InspectorPanel(QFrame):
             self.sl_annot_lw.value() / 100.0,
             self.sl_annot_sx.value() / 100.0,
             self.sl_annot_sy.value() / 100.0,
+            str(self.combo_annot_weight.currentData() or "normal"),
         )
 
     def sync_selected_annotation(self, a):
@@ -1155,14 +1537,17 @@ class InspectorPanel(QFrame):
             return
         self._syncing = True
         self.annot_color_bar.set_color(a.get("color", "#F5C518"), emit=False)
+        fw_idx = self.combo_annot_weight.findData(str(a.get("font_weight", "normal")))
+        if fw_idx >= 0:
+            self.combo_annot_weight.setCurrentIndex(fw_idx)
         fs = int(round(float(a.get("font_scale", 1.0)) * 100))
-        self.sl_annot_size.setValue(max(40, min(350, fs)))
+        self.sl_annot_size.setValue(max(40, min(400, fs)))
         self._val_annot_size.setText(f"{self.sl_annot_size.value() / 100.0:.1f}×")
         sx = int(round(float(a.get("scale_x", 1.0)) * 100))
-        self.sl_annot_sx.setValue(max(30, min(300, sx)))
+        self.sl_annot_sx.setValue(max(30, min(400, sx)))
         self._val_annot_sx.setText(f"{self.sl_annot_sx.value() / 100.0:.1f}×")
         sy = int(round(float(a.get("scale_y", 1.0)) * 100))
-        self.sl_annot_sy.setValue(max(30, min(300, sy)))
+        self.sl_annot_sy.setValue(max(30, min(400, sy)))
         self._val_annot_sy.setText(f"{self.sl_annot_sy.value() / 100.0:.1f}×")
         self.sw_annot_bg.blockSignals(True)
         self.sw_annot_bg.setChecked(bool(a.get("bg", True)))
@@ -1191,15 +1576,20 @@ class InspectorPanel(QFrame):
             self._selected_annot_idx = -1
 
         def _row_title(a):
-            t_show = a["text"] if a["text"] else "(无文字)"
+            t_show = a["text"] if a["text"] else tr("ins.annot_empty_txt")
             return (t_show[:9] + "…") if len(t_show) > 10 else t_show
 
-        kind_tag = {"text": "文字", "number": "数字", "letter": "字母", "arrow": "箭头"}
+        kind_tag = {
+            "text": tr("ins.akind_text"),
+            "number": tr("ins.akind_number"),
+            "letter": tr("ins.akind_letter"),
+            "arrow": tr("ins.akind_arrow"),
+        }
 
         # Always update existing rows in-place when count matches so double-click on unselected rows works!
         if self._annotations and len(self._annot_rows) == len(self._annotations):
             for idx, (rw, a) in enumerate(zip(self._annot_rows, self._annotations)):
-                k_lbl = kind_tag.get(a["kind"], "标注")
+                k_lbl = kind_tag.get(a["kind"], tr("ins.sec_annot"))
                 rw.update_row(
                     idx, _row_title(a), k_lbl,
                     selected=(idx == self._selected_annot_idx),
@@ -1226,9 +1616,8 @@ class InspectorPanel(QFrame):
 
         self._lbl_annot_empty.setVisible(False)
         self.btn_clear_annot.setEnabled(True)
-        kind_tag = {"text": "文字", "number": "数字", "letter": "字母", "arrow": "箭头"}
         for idx, a in enumerate(self._annotations):
-            k_lbl = kind_tag.get(a["kind"], "标注")
+            k_lbl = kind_tag.get(a["kind"], tr("ins.sec_annot"))
             row = MeasurementItemRow(
                 idx, _row_title(a), k_lbl,
                 selected=(idx == self._selected_annot_idx),
@@ -1255,7 +1644,7 @@ class InspectorPanel(QFrame):
     def _on_annot_row_edit(self, idx):
         if 0 <= idx < len(self._annotations):
             old_t = self._annotations[idx]["text"]
-            new_t, ok = QInputDialog.getText(self, "编辑标注文字", "输入新的标注文字（箭头可留空）：", text=old_t)
+            new_t, ok = QInputDialog.getText(self, tr("cv.dlg_edit_annot_title"), tr("cv.dlg_text_prompt"), text=old_t)
             if ok:
                 if self._annotations[idx]["kind"] == "arrow" or new_t.strip():
                     self.edit_annotation_requested.emit(idx, new_t.strip())
@@ -1325,9 +1714,10 @@ class InspectorPanel(QFrame):
 
     def update_eraser_count(self, count):
         c = int(count)
+        self._last_eraser_count = c
         self.btn_undo_eraser.setEnabled(c > 0)
         self.btn_clear_eraser.setEnabled(c > 0)
-        self._lbl_eraser_count.setText(f"{c} 笔" if c > 0 else "")
+        self._lbl_eraser_count.setText(tr("ins.strokes_n", n=c) if c > 0 else "")
         self._lbl_eraser_count.setVisible(c > 0)
 
     def nudge_eraser_size(self, delta):
@@ -1384,9 +1774,10 @@ class InspectorPanel(QFrame):
 
         # Always update existing rows in-place when count matches so double-click on unselected rows & name-toggle sync work!
         if self._measurements and len(self._meas_rows) == len(self._measurements):
+            self.btn_copy_meas.setEnabled(True)
+            self.btn_csv_meas.setEnabled(True)
             for idx, (rw, m) in enumerate(zip(self._meas_rows, self._measurements)):
-                d_px = math.hypot(m["x2"] - m["x1"], m["y2"] - m["y1"])
-                val_txt = format_length_um(d_px * um_per_px, ascii_only=False) if um_per_px > 0 else f"{d_px:.1f} px"
+                val_txt = measure_display_value(m, um_per_px, format_length_um, ascii_only=False)
                 rw.update_row(
                     idx, m["label"], val_txt,
                     selected=(idx == self._selected_meas_idx),
@@ -1407,13 +1798,16 @@ class InspectorPanel(QFrame):
         if not self._measurements:
             self._lbl_meas_empty.setVisible(True)
             self.btn_clear_meas.setEnabled(False)
+            self.btn_copy_meas.setEnabled(False)
+            self.btn_csv_meas.setEnabled(False)
             return
 
         self._lbl_meas_empty.setVisible(False)
         self.btn_clear_meas.setEnabled(True)
+        self.btn_copy_meas.setEnabled(True)
+        self.btn_csv_meas.setEnabled(True)
         for idx, m in enumerate(self._measurements):
-            d_px = math.hypot(m["x2"] - m["x1"], m["y2"] - m["y1"])
-            val_txt = format_length_um(d_px * um_per_px, ascii_only=False) if um_per_px > 0 else f"{d_px:.1f} px"
+            val_txt = measure_display_value(m, um_per_px, format_length_um, ascii_only=False)
             row = MeasurementItemRow(
                 idx, m["label"], val_txt,
                 selected=(idx == self._selected_meas_idx),
@@ -1438,49 +1832,153 @@ class InspectorPanel(QFrame):
     def _on_meas_row_rename(self, idx):
         if 0 <= idx < len(self._measurements):
             old_lbl = self._measurements[idx]["label"]
-            new_lbl, ok = QInputDialog.getText(self, "重命名测距", "输入简短备注名称（如 熔宽、熔深、气孔）：", text=old_lbl)
+            new_lbl, ok = QInputDialog.getText(self, tr("cv.dlg_rename_title"), tr("cv.dlg_rename_prompt"), text=old_lbl)
             if ok and new_lbl.strip():
                 self.rename_measurement_requested.emit(idx, new_lbl.strip())
 
-    # ---- Sliders & Crop ----
+    # ---- Sliders, WB/CLAHE, Histogram, Phase & Crop ----
+    def update_histogram(self, bins):
+        self.mini_hist.set_bins(bins)
+
+    def _on_wb_toggled(self, _checked):
+        if self._syncing:
+            return
+        self._emit_adjustments()
+        self.adjustments_committed.emit()
+
+    def _on_phase_user(self, *_):
+        if self._syncing:
+            return
+        enabled = self.sw_phase.isChecked()
+        self._phase_body.setVisible(enabled)
+        mode = str(self.combo_phase_mode.currentData() or "dark")
+        auto_otsu = enabled and (self.sender() in (self.sw_phase, self.combo_phase_mode))
+        thresh = None if auto_otsu else int(self.sl_phase_thresh.value())
+        self.phase_analysis_changed.emit(enabled, mode, thresh)
+
+    def _on_phase_slider_user(self, val):
+        self._val_phase_thresh.setText(str(int(val)))
+        if self._syncing or not self.sw_phase.isChecked():
+            return
+        mode = str(self.combo_phase_mode.currentData() or "dark")
+        self.phase_analysis_changed.emit(True, mode, int(val))
+
+    def set_phase_ui_off(self):
+        self._syncing = True
+        self.sw_phase.blockSignals(True)
+        self.sw_phase.setChecked(False)
+        self.sw_phase.blockSignals(False)
+        self._phase_body.setVisible(False)
+        self._last_phase_res = {}
+        self._lbl_phase_pct.setText("0.00%")
+        self._lbl_phase_meta.setText(tr("ins.count_n", n=0))
+        self._syncing = False
+
+    def update_phase_result(self, res):
+        self._last_phase_res = dict(res) if res else {}
+        if not res:
+            self._lbl_phase_pct.setText("0.00%")
+            self._lbl_phase_meta.setText(tr("ins.count_n", n=0))
+            return
+        t_val = int(res.get("threshold", self.sl_phase_thresh.value()))
+        self._syncing = True
+        self.sl_phase_thresh.blockSignals(True)
+        self.sl_phase_thresh.setValue(t_val)
+        self.sl_phase_thresh.blockSignals(False)
+        self._val_phase_thresh.setText(str(t_val))
+        self._syncing = False
+
+        pct = float(res.get("fraction_pct", 0.0))
+        cnt = int(res.get("count", 0))
+        d_um = float(res.get("mean_equiv_diam_um", 0.0))
+        self._lbl_phase_pct.setText(f"{pct:.2f}%")
+        if d_um > 0.01:
+            self._lbl_phase_meta.setText(tr("ins.count_diam", n=cnt, d=format_length_um(d_um)))
+        else:
+            self._lbl_phase_meta.setText(tr("ins.count_n", n=cnt))
+
     def _refresh_slider_labels(self):
         b = self.sl_bright.value()
         c = self.sl_contrast.value() / 100.0
         s = self.sl_sharp.value() / 100.0
+        cl = self.sl_clahe.value() / 100.0
+        wb = self.sw_auto_wb.isChecked()
         self._val_bright.setText(f"{b:+d}")
         self._val_contrast.setText(f"{c:.2f}×")
         self._val_sharp.setText(f"{s:.2f}")
-        return b, c, s
+        self._val_clahe.setText(f"{int(round(cl * 100))}%")
+        return b, c, s, wb, cl
+
+    def _on_split_compare_toggled(self, checked):
+        self.btn_split_compare.setProperty("active", "true" if checked else "false")
+        self.btn_split_compare.style().unpolish(self.btn_split_compare)
+        self.btn_split_compare.style().polish(self.btn_split_compare)
+        self.split_compare_changed.emit(bool(checked))
+
+    def set_split_compare_ui(self, checked):
+        self.btn_split_compare.blockSignals(True)
+        self.btn_split_compare.setChecked(bool(checked))
+        self.btn_split_compare.setProperty("active", "true" if checked else "false")
+        self.btn_split_compare.style().unpolish(self.btn_split_compare)
+        self.btn_split_compare.style().polish(self.btn_split_compare)
+        self.btn_split_compare.blockSignals(False)
 
     def _on_slider_changed(self, *_):
         self._refresh_slider_labels()
         self._adj_timer.start()
+        if not any(sl.isSliderDown() for sl in (self.sl_bright, self.sl_contrast, self.sl_sharp, self.sl_clahe)):
+            self._adj_commit_timer.start()
+
+    def _on_slider_committed(self):
+        self._adj_commit_timer.stop()
+        if self._adj_timer.isActive():
+            self._adj_timer.stop()
+            self._emit_adjustments()
+        self.adjustments_committed.emit()
+
+    def _on_reset_adj_user(self):
+        self._adj_commit_timer.stop()
+        self.reset_adjustments(emit=True)
+        self.adjustments_committed.emit()
 
     def _emit_adjustments(self):
-        b, c, s = self._refresh_slider_labels()
-        self.adjustments_changed.emit(b, c, s)
+        b, c, s, wb, cl = self._refresh_slider_labels()
+        self.adjustments_changed.emit(b, c, s, wb, cl)
 
-    def set_adjustments_ui(self, b, c, s):
+    def set_adjustments_ui(self, b, c, s, auto_wb=False, clahe=0.0):
         self._adj_timer.stop()
+        self._adj_commit_timer.stop()
         self.sl_bright.blockSignals(True)
         self.sl_contrast.blockSignals(True)
         self.sl_sharp.blockSignals(True)
+        self.sl_clahe.blockSignals(True)
+        self.sw_auto_wb.blockSignals(True)
         self.sl_bright.setValue(int(b))
         self.sl_contrast.setValue(int(round(c * 100)))
         self.sl_sharp.setValue(int(round(s * 100)))
+        self.sl_clahe.setValue(int(round(float(clahe) * 100)))
+        self.sw_auto_wb.setChecked(bool(auto_wb))
         self.sl_bright.blockSignals(False)
         self.sl_contrast.blockSignals(False)
         self.sl_sharp.blockSignals(False)
+        self.sl_clahe.blockSignals(False)
+        self.sw_auto_wb.blockSignals(False)
         self._refresh_slider_labels()
 
     def reset_adjustments(self, emit=True):
         self._adj_timer.stop()
-        self.set_adjustments_ui(0, 1.0, 0.0)
+        self.set_adjustments_ui(0, 1.0, 0.0, False, 0.0)
         if emit:
             self._emit_adjustments()
 
     def adjustment_values(self):
-        return (self.sl_bright.value(), self.sl_contrast.value() / 100.0, self.sl_sharp.value() / 100.0)
+        return (
+            self.sl_bright.value(),
+            self.sl_contrast.value() / 100.0,
+            self.sl_sharp.value() / 100.0,
+            self.sw_auto_wb.isChecked(),
+            self.sl_clahe.value() / 100.0,
+        )
 
     def scale_bar_values(self):
         return (
@@ -1491,6 +1989,235 @@ class InspectorPanel(QFrame):
             str(self.combo_bar_style.currentData() or "card"),
             self.sb_color_bar.color(),
         )
+
+    def scale_bar_state_dict(self):
+        show, um_px, bar_um, pos, style, color = self.scale_bar_values()
+        return {
+            "show": show,
+            "um_per_px": um_px,
+            "bar_um": bar_um,
+            "pos": pos,
+            "style": style,
+            "color": color,
+            "preset": self._current_preset_key(),
+        }
+
+    def apply_scale_bar_state(self, sb_dict):
+        if not isinstance(sb_dict, dict):
+            return
+        self._syncing = True
+        try:
+            preset = str(sb_dict.get("preset") or "")
+            if preset:
+                if not self._select_preset_key(preset):
+                    self._select_preset_key("自定义")
+            if "um_per_px" in sb_dict:
+                um_val = float(sb_dict["um_per_px"])
+                self.spin_um.setValue(um_val)
+                cur_k = self._current_preset_key()
+                if cur_k != "自定义" and abs(self._presets.get(cur_k, -1.0) - um_val) > 1e-5:
+                    self._select_preset_key("自定义")
+                if self._current_preset_key() == "自定义":
+                    self._last_custom_um = um_val
+            if "show" in sb_dict:
+                self.sw_scale.blockSignals(True)
+                self.sw_scale.setChecked(bool(sb_dict["show"]))
+                self.sw_scale.blockSignals(False)
+            if "bar_um" in sb_dict:
+                idx = self.combo_bar_len.findData(int(sb_dict["bar_um"]))
+                if idx >= 0:
+                    self.combo_bar_len.setCurrentIndex(idx)
+            if "pos" in sb_dict:
+                idx = self.combo_bar_pos.findData(str(sb_dict["pos"]))
+                if idx >= 0:
+                    self.combo_bar_pos.setCurrentIndex(idx)
+            if "style" in sb_dict:
+                idx = self.combo_bar_style.findData(str(sb_dict["style"]))
+                if idx >= 0:
+                    self.combo_bar_style.setCurrentIndex(idx)
+            if "color" in sb_dict and sb_dict["color"]:
+                self.sb_color_bar.set_color(str(sb_dict["color"]), emit=False)
+        finally:
+            self._syncing = False
+        if self._measurements:
+            self.update_measurements(self._measurements, self._selected_meas_idx)
+
+    def apply_calibration_pref(self, preset_name, um_val):
+        self._syncing = True
+        try:
+            if preset_name:
+                if not self._select_preset_key(preset_name):
+                    self._select_preset_key("自定义")
+            if um_val is not None and float(um_val) >= 0:
+                uv = float(um_val)
+                self.spin_um.setValue(uv)
+                cur_k = self._current_preset_key()
+                if cur_k != "自定义" and abs(self._presets.get(cur_k, -1.0) - uv) > 1e-5:
+                    self._select_preset_key("自定义")
+                self._last_custom_um = uv
+        finally:
+            self._syncing = False
+        if self._measurements:
+            self.update_measurements(self._measurements, self._selected_meas_idx)
+
+    def calibration_pref(self):
+        return self._current_preset_key(), float(self.spin_um.value())
+
+    def retranslate_ui(self):
+        """Hot-retranslate every label, button, tooltip and combobox item without resetting user state."""
+        self._syncing = True
+        try:
+            self._sec_cal.setText(tr("ins.sec_cal"))
+            self._lbl_obj.setText(tr("ins.obj"))
+            for i in range(self.combo_preset.count()):
+                k = str(self.combo_preset.itemData(i) or self.combo_preset.itemText(i))
+                self.combo_preset.setItemText(i, translate_preset_name(k))
+            self.btn_save_preset.setText(tr("ins.save"))
+            self.btn_save_preset.setToolTip(tr("ins.save_preset_tip"))
+            self.btn_cal.setText(tr("ins.cal_line"))
+            self.btn_cal.setToolTip(tr("ins.cal_line_tip"))
+            self._lbl_sb.setText(tr("ins.scale_bar"))
+            self.btn_reset_sb_pos.setText(tr("ins.reset_pos"))
+            self.btn_reset_sb_pos.setToolTip(tr("ins.reset_pos_tip"))
+            self._lbl_sblen.setText(tr("ins.length"))
+            if self.combo_bar_len.count() > 0:
+                self.combo_bar_len.setItemText(0, tr("ins.auto"))
+            pos_map = {"br": "ins.pos_br", "bl": "ins.pos_bl", "tr": "ins.pos_tr", "tl": "ins.pos_tl"}
+            for i in range(self.combo_bar_pos.count()):
+                k = pos_map.get(str(self.combo_bar_pos.itemData(i)))
+                if k:
+                    self.combo_bar_pos.setItemText(i, tr(k))
+            self.combo_bar_pos.setToolTip(tr("ins.pos_tip"))
+            st_map = {"card": "ins.style_card", "nobg": "ins.style_nobg"}
+            for i in range(self.combo_bar_style.count()):
+                k = st_map.get(str(self.combo_bar_style.itemData(i)))
+                if k:
+                    self.combo_bar_style.setItemText(i, tr(k))
+            self._lbl_sb_color.setText(tr("ins.color"))
+
+            self._sec_meas.setText(tr("ins.sec_meas"))
+            self.btn_copy_meas.setText(tr("ins.copy"))
+            self.btn_copy_meas.setToolTip(tr("ins.copy_tip"))
+            self.btn_csv_meas.setToolTip(tr("ins.csv_tip"))
+            self.btn_clear_meas.setText(tr("sb.clear"))
+            self._lbl_m_kind.setText(tr("ins.kind"))
+            mk_map = {"line": "ins.kind_line", "angle": "ins.kind_angle", "circle": "ins.kind_circle", "polygon": "ins.kind_polygon"}
+            for i in range(self.combo_meas_kind.count()):
+                k = mk_map.get(str(self.combo_meas_kind.itemData(i)))
+                if k:
+                    self.combo_meas_kind.setItemText(i, tr(k))
+            self.combo_meas_kind.setToolTip(tr("ins.kind_tip"))
+            self._lbl_show_m.setText(tr("ins.show"))
+            self._lbl_m_name.setText(tr("ins.name"))
+            self.sw_meas_name.setToolTip(tr("ins.name_tip"))
+            self._lbl_m_style.setText(tr("ins.style"))
+            ms_map = {"ticks": "ins.mstyle_ticks", "arrows": "ins.mstyle_arrows", "dots": "ins.mstyle_dots", "dashed": "ins.mstyle_dashed"}
+            for i in range(self.combo_meas_style.count()):
+                k = ms_map.get(str(self.combo_meas_style.itemData(i)))
+                if k:
+                    self.combo_meas_style.setItemText(i, tr(k))
+            self._lbl_m_color.setText(tr("ins.color"))
+            self._lbl_m_width.setText(tr("ins.line_width"))
+            self._lbl_meas_empty.setText(tr("ins.meas_empty"))
+
+            self._sec_annot.setText(tr("ins.sec_annot"))
+            self.btn_clear_annot.setText(tr("sb.clear"))
+            self._lbl_ann_kind.setText(tr("ins.type"))
+            ak_map = {"text": "ins.akind_text", "number": "ins.akind_number", "letter": "ins.akind_letter", "arrow": "ins.akind_arrow"}
+            for i in range(self.combo_annot_kind.count()):
+                k = ak_map.get(str(self.combo_annot_kind.itemData(i)))
+                if k:
+                    self.combo_annot_kind.setItemText(i, tr(k))
+            self._lbl_arrow_style.setText(tr("ins.arrow"))
+            as_map = {"solid": "ins.astyle_solid", "open": "ins.astyle_open", "dashed": "ins.astyle_dashed", "dot": "ins.astyle_dot"}
+            for i in range(self.combo_arrow_style.count()):
+                k = as_map.get(str(self.combo_arrow_style.itemData(i)))
+                if k:
+                    self.combo_arrow_style.setItemText(i, tr(k))
+            self._lbl_arrow_lw.setText(tr("ins.thickness"))
+            self._lbl_ann_color.setText(tr("ins.color"))
+            self._lbl_ann_fw.setText(tr("ins.font_weight"))
+            fw_map = {"light": "ins.fw_light", "normal": "ins.fw_normal", "bold": "ins.fw_bold"}
+            for i in range(self.combo_annot_weight.count()):
+                k = fw_map.get(str(self.combo_annot_weight.itemData(i)))
+                if k:
+                    self.combo_annot_weight.setItemText(i, tr(k))
+            self._lbl_ann_size.setText(tr("ins.scale_uniform"))
+            self._lbl_ann_sx.setText(tr("ins.scale_x"))
+            self._lbl_ann_sy.setText(tr("ins.scale_y"))
+            self._lbl_ann_bg.setText(tr("ins.bg_badge"))
+            self._lbl_show_ann.setText(tr("ins.show"))
+            self._lbl_annot_empty.setText(tr("ins.annot_empty"))
+
+            self._sec_eraser.setText(tr("ins.sec_eraser"))
+            self.btn_undo_eraser.setText(tr("ins.undo"))
+            self.btn_clear_eraser.setText(tr("sb.clear"))
+            self._lbl_er_mode.setText(tr("ins.mode"))
+            er_map = {"inpaint": "ins.er_inpaint", "lama": "ins.er_lama", "color": "ins.er_color"}
+            for i in range(self.combo_eraser_mode.count()):
+                k = er_map.get(str(self.combo_eraser_mode.itemData(i)))
+                if k:
+                    self.combo_eraser_mode.setItemText(i, tr(k))
+            self._lbl_er_sz.setText(tr("ins.brush"))
+            self.btn_eyedropper.setText(tr("ins.eyedropper"))
+            self.btn_eyedropper.setToolTip(tr("ins.eyedropper_tip"))
+            c_er = getattr(self, "_last_eraser_count", 0)
+            self._lbl_eraser_count.setText(tr("ins.strokes_n", n=c_er) if c_er > 0 else "")
+
+            self._sec_rot_crop.setText(tr("ins.sec_rot_crop"))
+            self.btn_rot_reset.setText(tr("ins.zero"))
+            if self.combo_crop_ratio.count() > 0:
+                self.combo_crop_ratio.setItemText(0, tr("ins.crop_free"))
+            self.btn_auto_crop.setText(tr("ins.auto_crop"))
+            self.btn_auto_crop.setToolTip(tr("ins.auto_crop_tip"))
+            self.btn_clear_crop.setText(tr("ins.clear_crop"))
+
+            self._sec_tone.setText(tr("ins.sec_tone"))
+            self.btn_split_compare.setText(tr("ins.split"))
+            self.btn_split_compare.setToolTip(tr("ins.split_tip"))
+            self.btn_compare.setText(tr("ins.compare"))
+            self.btn_compare.setToolTip(tr("ins.compare_tip"))
+            self.btn_reset_adj.setText(tr("ins.reset"))
+            self.mini_hist.setToolTip(tr("ins.hist_tip"))
+            self._lbl_wb.setText(tr("ins.wb"))
+            self._lbl_wb.setToolTip(tr("ins.wb_tip"))
+            self.sw_auto_wb.setToolTip(tr("ins.wb_tip"))
+            self._lbl_bright.setText(tr("ins.bright"))
+            self._lbl_contrast.setText(tr("ins.contrast"))
+            self._lbl_sharp.setText(tr("ins.sharp"))
+            self._lbl_clahe.setText(tr("ins.clahe"))
+            self.sl_clahe.setToolTip(tr("ins.clahe_tip"))
+
+            self._sec_phase.setText(tr("ins.sec_phase"))
+            self.sw_phase.setToolTip(tr("ins.phase_tip"))
+            ph_map = {"dark": "ins.phase_dark", "bright": "ins.phase_bright"}
+            for i in range(self.combo_phase_mode.count()):
+                k = ph_map.get(str(self.combo_phase_mode.itemData(i)))
+                if k:
+                    self.combo_phase_mode.setItemText(i, tr(k))
+            self.combo_phase_mode.setToolTip(tr("ins.phase_mode_tip"))
+            self.btn_phase_otsu.setToolTip(tr("ins.otsu_tip"))
+            self._lbl_ph_t.setText(tr("ins.thresh"))
+
+            self.btn_batch.setText(tr("ins.batch"))
+            self.btn_batch.setToolTip(tr("ins.batch_tip"))
+            self.btn_export.setText(tr("ins.export_hd"))
+            self.btn_export.setToolTip(tr("ins.export_hd_tip"))
+
+            self.mini_hist.retranslate_ui()
+            for bar in (self.sb_color_bar, self.meas_color_bar, self.annot_color_bar, self.eraser_color_bar):
+                bar.retranslate_ui()
+            for sl in self.findChildren(ResettableSlider):
+                sl.retranslate_ui()
+            for rw in self._meas_rows:
+                rw.retranslate_ui()
+            for rw in self._annot_rows:
+                rw.retranslate_ui()
+        finally:
+            self._syncing = False
+        self.update_phase_result(getattr(self, "_last_phase_res", {}))
+        if self._annotations:
+            self.update_annotations(self._annotations, self._selected_annot_idx)
 
     def set_show_measurements_ui(self, show):
         self.sw_show_meas.blockSignals(True)
@@ -1518,6 +2245,15 @@ class InspectorPanel(QFrame):
             QFrame#InspectorPanel {{
                 background-color: {t["BG_SIDEBAR"]};
                 border-left: 1px solid {t["BORDER_HAIRLINE"]};
+            }}
+            QFrame#InspectorPanel QPushButton#SecondaryBtn {{
+                padding: 0px 8px;
+            }}
+            QFrame#InspectorPanel QPushButton#ToolBtn {{
+                padding: 0px 6px;
+            }}
+            QFrame#InspectorPanel QPushButton#GhostBtn {{
+                padding: 0px 4px;
             }}
             QComboBox, QDoubleSpinBox {{
                 background-color: {t["BG_INPUT"]};
@@ -1551,16 +2287,23 @@ class InspectorPanel(QFrame):
         """)
         for lbl in (
             self._lbl_obj, self._lbl_um, self._lbl_sb, self._lbl_sblen, self._lbl_sb_color,
-            self._lbl_show_m, self._lbl_m_name, self._lbl_m_style, self._lbl_m_color, self._lbl_m_width,
+            self._lbl_m_kind, self._lbl_show_m, self._lbl_m_name, self._lbl_m_style, self._lbl_m_color, self._lbl_m_width,
             self._lbl_ann_kind, self._lbl_arrow_style, self._lbl_arrow_lw,
-            self._lbl_ann_color, self._lbl_ann_size, self._lbl_ann_sx, self._lbl_ann_sy,
+            self._lbl_ann_color, self._lbl_ann_fw, self._lbl_ann_size, self._lbl_ann_sx, self._lbl_ann_sy,
             self._lbl_ann_bg, self._lbl_show_ann, self._lbl_er_mode, self._lbl_er_sz,
+            self._lbl_wb, self._lbl_ph_t,
         ):
             lbl.setStyleSheet(f"color: {t['TEXT_SECONDARY']}; font-size: 12px;")
-        for box in (self._meas_box, self._annot_box):
+        for box in (self._meas_box, self._annot_box, self._phase_card):
             box.setStyleSheet(
                 f"QFrame {{ background-color: {t['BG_SURFACE']}; border: 1px solid {t['BORDER_HAIRLINE']}; border-radius: {r_box}; }}"
             )
+        self._lbl_phase_pct.setStyleSheet(
+            f"color: {t['ACCENT_AMBER']}; font-family: {theme.FONT_MONO}; font-size: 13px; font-weight: 700; background: transparent; border: none;"
+        )
+        self._lbl_phase_meta.setStyleSheet(
+            f"color: {t['TEXT_SECONDARY']}; font-family: {theme.FONT_MONO}; font-size: 11px; background: transparent; border: none;"
+        )
         for empty_lbl in (self._lbl_meas_empty, self._lbl_annot_empty):
             empty_lbl.setStyleSheet(
                 f"color: {t['TEXT_MUTED']}; font-size: 11px; background: transparent; border: none; padding: 4px;"
@@ -1568,17 +2311,22 @@ class InspectorPanel(QFrame):
         self._lbl_eraser_count.setStyleSheet(f"color: {t['TEXT_MUTED']}; font-family: {theme.FONT_MONO}; font-size: 11px;")
         self.lbl_crop.setStyleSheet(f"color: {t['TEXT_PRIMARY']}; font-family: {theme.FONT_MONO}; font-size: 11px;")
         for val_lbl in (
-            self._val_bright, self._val_contrast, self._val_sharp,
+            self._val_bright, self._val_contrast, self._val_sharp, self._val_clahe,
             self._val_meas_width, self._val_annot_size, self._val_annot_sx, self._val_annot_sy,
-            self._val_annot_lw, self._val_eraser_size
+            self._val_annot_lw, self._val_eraser_size, self._val_phase_thresh,
         ):
             val_lbl.setStyleSheet(f"color: {t['TEXT_SECONDARY']}; font-family: {theme.FONT_MONO}; font-size: 11px;")
         self.btn_eyedropper.setIcon(make_icon("eyedropper", t["TEXT_PRIMARY"], 13))
+        self.btn_split_compare.setIcon(make_icon("split", t["TEXT_PRIMARY"], 13))
+        self.btn_batch.setIcon(make_icon("batch", t["TEXT_PRIMARY"], 13))
+        self.mini_hist.apply_theme()
         self.sw_scale.apply_theme()
         self.sw_show_meas.apply_theme()
         self.sw_meas_name.apply_theme()
         self.sw_annot_bg.apply_theme()
         self.sw_show_annot.apply_theme()
+        self.sw_auto_wb.apply_theme()
+        self.sw_phase.apply_theme()
         self.sb_color_bar.apply_theme()
         self.meas_color_bar.apply_theme()
         self.annot_color_bar.apply_theme()

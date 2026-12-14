@@ -3,6 +3,7 @@
 """
 import os
 import sys
+import math
 import json
 import traceback
 
@@ -19,7 +20,7 @@ if sys.platform.startswith("win") and "PyQt5" not in sys.modules and not getattr
                 pass
 
 from PIL import Image
-from PyQt5.QtCore import Qt, QEvent, QThread, QTimer, pyqtSignal, QSize, QPropertyAnimation, QEasingCurve
+from PyQt5.QtCore import Qt, QEvent, QThread, QTimer, QTranslator, QLibraryInfo, pyqtSignal, QSize, QPropertyAnimation, QEasingCurve
 from PyQt5.QtGui import QIcon, QPixmap
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QFrame, QLabel, QPushButton,
@@ -28,15 +29,22 @@ from PyQt5.QtWidgets import (
 )
 
 from stitch_core import (
-    IMAGE_EXTS, discover_sample_folders, list_images, stitch_folder, export_processed_fullres
+    IMAGE_EXTS, discover_sample_folders, list_images, stitch_folder,
+    reblend_tiles_from_boxes, export_processed_fullres, format_length_um,
+    get_image_display_size, get_rotated_bounds,
 )
+from analysis_core import build_measurements_table
 import theme
+import i18n
+from i18n import tr
 from widgets import (
     make_icon, CowMascotBadge, ToggleSwitch, SegmentedControl,
     DropZoneWidget, SpecimenRowWidget, OpticalCanvasWidget
 )
 from inspector import InspectorPanel
 from updater import APP_VERSION, UpdateCheckWorker, UpdateDialog, load_ignored_version
+from project_io import load_app_settings, save_app_settings, load_project, save_project, summarize_project
+from batch_dialog import BatchExportDialog, ShortcutsDialog
 
 Image.MAX_IMAGE_PIXELS = None
 
@@ -60,10 +68,11 @@ class StitchWorker(QThread):
     item_started = pyqtSignal(int)
     item_progress = pyqtSignal(int, int, str)
     item_finished = pyqtSignal(int, dict)
+    item_cancelled = pyqtSignal(int)
     item_failed = pyqtSignal(int, str)
     all_finished = pyqtSignal()
 
-    def __init__(self, tasks, out_dir, out_format, crop_black, save_preview):
+    def __init__(self, tasks, out_dir, out_format, crop_black, save_preview, flat_field=True):
         """tasks: list of (row_idx, folder_path) pairs to stitch."""
         super().__init__()
         self.tasks = list(tasks)
@@ -71,6 +80,7 @@ class StitchWorker(QThread):
         self.out_format = out_format
         self.crop_black = crop_black
         self.save_preview = save_preview
+        self.flat_field = bool(flat_field)
         self._cancelled = False
 
     def cancel(self):
@@ -91,12 +101,13 @@ class StitchWorker(QThread):
                     out_format=self.out_format,
                     crop_black=self.crop_black,
                     save_preview=self.save_preview,
+                    flat_field=self.flat_field,
                     progress_cb=lambda pct, msg, r=idx: self.item_progress.emit(r, pct, msg),
                     cancel_check=lambda: self._cancelled,
                 )
                 self.item_finished.emit(idx, res)
             except InterruptedError:
-                self.item_failed.emit(idx, "已停止")
+                self.item_cancelled.emit(idx)
                 break
             except Exception as e:
                 traceback.print_exc()
@@ -104,13 +115,59 @@ class StitchWorker(QThread):
         self.all_finished.emit()
 
 
+class ReblendWorker(QThread):
+    progress = pyqtSignal(int, str)
+    finished_ok = pyqtSignal(int, dict)
+    cancelled = pyqtSignal(int)
+    failed = pyqtSignal(int, str)
+
+    def __init__(self, row_idx, folder_path, tile_boxes, out_dir, out_format, save_preview, flat_field):
+        super().__init__()
+        self.row_idx = int(row_idx)
+        self.folder_path = folder_path
+        self.tile_boxes = list(tile_boxes)
+        self.out_dir = out_dir
+        self.out_format = out_format
+        self.save_preview = bool(save_preview)
+        self.flat_field = bool(flat_field)
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    def run(self):
+        try:
+            res = reblend_tiles_from_boxes(
+                folder_path=self.folder_path,
+                tile_boxes=self.tile_boxes,
+                out_dir=self.out_dir,
+                out_format=self.out_format,
+                save_preview=self.save_preview,
+                flat_field=self.flat_field,
+                progress_cb=lambda pct, msg: self.progress.emit(pct, msg),
+                cancel_check=lambda: self._cancelled,
+            )
+            self.finished_ok.emit(self.row_idx, res)
+        except InterruptedError:
+            self.cancelled.emit(self.row_idx)
+        except Exception as e:
+            traceback.print_exc()
+            self.failed.emit(self.row_idx, str(e))
+
+
 class ExportWorker(QThread):
+    progress = pyqtSignal(int, str)
     finished_ok = pyqtSignal(str, int, int)
+    cancelled = pyqtSignal()
     failed = pyqtSignal(str)
 
     def __init__(self, kwargs):
         super().__init__()
-        self.kwargs = kwargs
+        self.kwargs = dict(kwargs)
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
 
     def run(self):
         try:
@@ -118,8 +175,13 @@ class ExportWorker(QThread):
             if not os.path.splitext(dst)[1]:
                 dst = dst + ".jpg"
                 self.kwargs["dst_path"] = dst
-            w, h = export_processed_fullres(**self.kwargs)
+            kw = dict(self.kwargs)
+            kw["cancel_check"] = lambda: self._cancelled
+            kw["progress_cb"] = lambda pct, msg: self.progress.emit(pct, msg)
+            w, h = export_processed_fullres(**kw)
             self.finished_ok.emit(dst, w, h)
+        except InterruptedError:
+            self.cancelled.emit()
         except Exception as e:
             traceback.print_exc()
             self.failed.emit(str(e))
@@ -141,34 +203,53 @@ def _v_divider(height=14):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("金相显微拼图工作台")
+        self._prefs = load_app_settings()
+        self._lang = i18n.set_lang(self._prefs.get("lang", "zh"), QApplication.instance())
+        self.setWindowTitle(tr("app.title"))
         icon_path = _find_asset("app_icon.ico") or _find_asset("app_icon.png")
         if icon_path:
             self.setWindowIcon(QIcon(icon_path))
-        self.resize(1360, 790)
+        self.resize(
+            max(1040, int(self._prefs.get("window_w", 1360))),
+            max(640, int(self._prefs.get("window_h", 790))),
+        )
         self.setMinimumSize(1040, 640)
         self.setAcceptDrops(True)
 
         self.folders = []
         self.rows = []
         self.results = {}
-        self.edit_states = {}  # folder_key -> canvas state dict (persists across specimen switches)
+        self.edit_states = {}  # folder_key -> canvas+scale_bar state dict (persists across switches & restarts)
+        self._prompted_project_keys = set()  # tracks specimens already asked about restoring disk project this session
+        self._dirty_project_keys = set()     # only overwrite disk project when user actually mutated state
         self.selected_idx = -1
         self.worker = None
+        self.reblend_worker = None
         self.export_worker = None
         self._is_running = False
-        self._theme_mode = "cow"
+        self._ai_busy = False
+        self._is_closing = False
+        self._theme_mode = str(self._prefs.get("theme", "cow"))
         self._tool_mode = "pan"
         self._compact_toolbar = None
+        self._ultra_toolbar = None
         self._update_worker = None
         self._pending_update = None
         self._update_check_manual = False
 
+        # 800ms debounce timer for non-destructive project auto-save
+        self._autosave_timer = QTimer(self)
+        self._autosave_timer.setSingleShot(True)
+        self._autosave_timer.setInterval(800)
+        self._autosave_timer.timeout.connect(self._flush_current_project)
+
         self._init_ui()
+        self._apply_saved_preferences()
         # Prevent buttons, toggles, combos & sliders from stealing Spacebar/Arrow keyboard focus
         for w in self.findChildren((QPushButton, ToggleSwitch, QComboBox, QSlider)):
             w.setFocusPolicy(Qt.NoFocus)
-        self.apply_theme("cow")
+        self.apply_theme(self._theme_mode)
+        self.retranslate_ui()
         self._update_toolbar_compactness()
         QTimer.singleShot(2500, self._check_updates_silent)
 
@@ -199,20 +280,20 @@ class MainWindow(QMainWindow):
         title_col = QVBoxLayout()
         title_col.setContentsMargins(0, 0, 0, 0)
         title_col.setSpacing(2)
-        lbl_title = QLabel("金相显微拼图工作台")
-        lbl_title.setObjectName("BrandTitle")
+        self._lbl_brand_title = QLabel(tr("app.title"))
+        self._lbl_brand_title.setObjectName("BrandTitle")
 
         status_line = QHBoxLayout()
         status_line.setContentsMargins(0, 0, 0, 0)
         status_line.setSpacing(6)
         self._engine_dot = QLabel()
         self._engine_dot.setFixedSize(6, 6)
-        self._engine_lbl = QLabel("就绪")
+        self._engine_lbl = QLabel(tr("app.ready"))
         status_line.addWidget(self._engine_dot)
         status_line.addWidget(self._engine_lbl)
         status_line.addStretch()
 
-        title_col.addWidget(lbl_title)
+        title_col.addWidget(self._lbl_brand_title)
         title_col.addLayout(status_line)
 
         h_lay.addWidget(self._logo_box)
@@ -297,9 +378,9 @@ class MainWindow(QMainWindow):
         settings_block.setContentsMargins(0, 0, 0, 0)
         settings_block.setSpacing(12)
 
-        lbl_set = QLabel("输出设置")
-        lbl_set.setObjectName("SectionLabel")
-        settings_block.addWidget(lbl_set)
+        self._lbl_output_title = QLabel(tr("sb.output_settings"))
+        self._lbl_output_title.setObjectName("SectionLabel")
+        settings_block.addWidget(self._lbl_output_title)
 
         out_row = QHBoxLayout()
         out_row.setSpacing(8)
@@ -336,6 +417,16 @@ class MainWindow(QMainWindow):
         t2_row.addStretch()
         t2_row.addWidget(self.sw_crop)
         settings_block.addLayout(t2_row)
+
+        t3_row = QHBoxLayout()
+        self._t3_lbl = QLabel("平场去暗角")
+        self._t3_lbl.setToolTip("自动校正显微镜视野四周渐晕暗角，消除拼缝棋盘格明暗条纹")
+        self.sw_flat_field = ToggleSwitch(checked=True)
+        self.sw_flat_field.setToolTip("自动校正显微镜视野四周渐晕暗角，消除拼缝棋盘格明暗条纹")
+        t3_row.addWidget(self._t3_lbl)
+        t3_row.addStretch()
+        t3_row.addWidget(self.sw_flat_field)
+        settings_block.addLayout(t3_row)
 
         body_lay.addLayout(settings_block)
         sb.addWidget(body, 1)
@@ -402,7 +493,8 @@ class MainWindow(QMainWindow):
         self.lbl_viewport_title.setMinimumWidth(64)
         self.lbl_viewport_title.setMaximumWidth(150)
         tb.addWidget(self.lbl_viewport_title)
-        tb.addWidget(_v_divider(16))
+        self._title_divider = _v_divider(16)
+        tb.addWidget(self._title_divider)
 
         # Zoom cluster (Fixed horizontal policy — never squished)
         self._zoom_box = QFrame()
@@ -454,6 +546,16 @@ class MainWindow(QMainWindow):
         self.btn_toggle_grid.setCheckable(True)
         self.btn_toggle_grid.toggled.connect(self._on_toggle_grid)
 
+        self.btn_undo = self._make_tool_btn("", "撤销 (Ctrl+Z)", 28)
+        self.btn_undo.setProperty("compact", "true")
+        self.btn_undo.setEnabled(False)
+        self.btn_undo.clicked.connect(self.on_undo)
+
+        self.btn_redo = self._make_tool_btn("", "重做 (Ctrl+Y)", 28)
+        self.btn_redo.setProperty("compact", "true")
+        self.btn_redo.setEnabled(False)
+        self.btn_redo.clicked.connect(self.on_redo)
+
         mb.addWidget(self.btn_mode_pan)
         mb.addWidget(self.btn_mode_measure)
         mb.addWidget(self.btn_mode_annotate)
@@ -462,6 +564,9 @@ class MainWindow(QMainWindow):
         mb.addWidget(self.btn_mode_crop)
         mb.addWidget(_v_divider(14))
         mb.addWidget(self.btn_toggle_grid)
+        mb.addWidget(_v_divider(14))
+        mb.addWidget(self.btn_undo)
+        mb.addWidget(self.btn_redo)
         tb.addWidget(self._mode_box)
 
         tb.addStretch(1)
@@ -495,12 +600,27 @@ class MainWindow(QMainWindow):
         self.btn_open_dir.setEnabled(False)
         self.btn_open_dir.clicked.connect(self.on_open_output_dir)
 
+        self.btn_lang = QPushButton(tr("app.lang_btn"))
+        self.btn_lang.setObjectName("ThemeBtn")
+        self.btn_lang.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.btn_lang.setCursor(Qt.PointingHandCursor)
+        self.btn_lang.setToolTip(tr("app.lang_tooltip"))
+        self.btn_lang.clicked.connect(self.on_toggle_lang)
+
+        self.btn_help = QPushButton()
+        self.btn_help.setObjectName("ThemeBtn")
+        self.btn_help.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.btn_help.setIconSize(QSize(16, 16))
+        self.btn_help.setCursor(Qt.PointingHandCursor)
+        self.btn_help.setToolTip(tr("tb.help_tip"))
+        self.btn_help.clicked.connect(self.on_show_shortcuts)
+
         self.btn_update = QPushButton()
         self.btn_update.setObjectName("ThemeBtn")
         self.btn_update.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.btn_update.setIconSize(QSize(16, 16))
         self.btn_update.setCursor(Qt.PointingHandCursor)
-        self.btn_update.setToolTip(f"检查更新 · v{APP_VERSION}")
+        self.btn_update.setToolTip(tr("tb.update_tip", ver=APP_VERSION))
         self.btn_update.clicked.connect(self.on_check_updates_manual)
 
         self.btn_theme = QPushButton()
@@ -511,23 +631,25 @@ class MainWindow(QMainWindow):
         self.btn_theme.clicked.connect(self.on_toggle_theme)
 
         self._responsive_buttons = [
-            (self.btn_fit, "适应"),
-            (self.btn_mode_pan, "平移"),
-            (self.btn_mode_measure, "测距"),
-            (self.btn_mode_annotate, "标注"),
-            (self.btn_mode_eraser, "橡皮擦"),
-            (self.btn_mode_level, "校直"),
-            (self.btn_mode_crop, "框选"),
-            (self.btn_toggle_grid, "拼缝"),
-            (self.btn_inspector, "检视面板"),
-            (self.btn_open_img, "原图"),
-            (self.btn_open_dir, "目录"),
+            (self.btn_fit, "tb.fit"),
+            (self.btn_mode_pan, "tb.pan"),
+            (self.btn_mode_measure, "tb.measure"),
+            (self.btn_mode_annotate, "tb.annotate"),
+            (self.btn_mode_eraser, "tb.eraser"),
+            (self.btn_mode_level, "tb.level"),
+            (self.btn_mode_crop, "tb.crop"),
+            (self.btn_toggle_grid, "tb.grid"),
+            (self.btn_inspector, "tb.inspector"),
+            (self.btn_open_img, "tb.open_img"),
+            (self.btn_open_dir, "tb.open_dir"),
         ]
         self._topbar = topbar
 
         tb.addWidget(self.btn_inspector)
         tb.addWidget(self.btn_open_img)
         tb.addWidget(self.btn_open_dir)
+        tb.addWidget(self.btn_lang)
+        tb.addWidget(self.btn_help)
         tb.addWidget(self.btn_update)
         tb.addWidget(self.btn_theme)
         rp.addWidget(topbar)
@@ -549,8 +671,17 @@ class MainWindow(QMainWindow):
         self.canvas.straighten_requested.connect(self._on_straighten_requested)
         self.canvas.crop_changed.connect(self._on_crop_changed)
         self.canvas.open_tile_requested.connect(self._on_open_tile_file)
+        self.canvas.reblend_tiles_requested.connect(self._on_reblend_tiles_requested)
+        self.canvas.history_changed.connect(self._on_history_changed)
+        self.canvas.history_restored.connect(self._on_history_restored)
+        self.canvas.state_mutated.connect(self._schedule_project_save)
+        self.canvas.ai_inpaint_busy.connect(self._on_ai_inpaint_busy)
 
         self.inspector = InspectorPanel()
+        self.canvas.histogram_changed.connect(self.inspector.update_histogram)
+        self.canvas.phase_result_changed.connect(self.inspector.update_phase_result)
+        self.canvas.image_loaded.connect(self._on_canvas_image_loaded)
+        self.canvas.image_load_failed.connect(self._on_canvas_image_load_failed)
         self.inspector.setMaximumWidth(0)
         self.inspector.setVisible(False)
         self._inspector_anim = QPropertyAnimation(self.inspector, b"maximumWidth", self)
@@ -558,19 +689,28 @@ class MainWindow(QMainWindow):
         self._inspector_anim.setEasingCurve(QEasingCurve.OutCubic)
         self._inspector_anim.finished.connect(self._on_inspector_anim_done)
         self.inspector.activate_tool_requested.connect(self._on_auto_activate_tool)
-        self.inspector.scale_bar_changed.connect(self.canvas.set_scale_bar)
+        self.inspector.scale_bar_changed.connect(self._on_inspector_scale_bar_changed)
         self.inspector.scale_bar_reset_pos_requested.connect(self.canvas.reset_scale_bar_pos)
         self.inspector.adjustments_changed.connect(self.canvas.set_adjustments)
+        self.inspector.adjustments_committed.connect(self.canvas.commit_adjustment_history)
         self.inspector.compare_original_changed.connect(self.canvas.set_compare_original)
+        self.inspector.split_compare_changed.connect(self.canvas.set_split_compare)
         self.inspector.angle_changed.connect(self._on_angle_changed)
         self.inspector.level_guide_changed.connect(self.canvas.set_show_level_guide)
+        self.inspector.measurement_kind_changed.connect(self.canvas.set_measurement_kind)
         self.inspector.measurement_options_changed.connect(self.canvas.set_measurement_options)
+        self.inspector.option_drag_started.connect(self.canvas.begin_option_drag)
+        self.inspector.option_drag_finished.connect(self.canvas.commit_option_history)
         self.inspector.show_measurements_changed.connect(self.canvas.set_show_measurements)
         self.inspector.select_measurement_requested.connect(self._on_inspector_select_measurement)
         self.inspector.toggle_measurement_visible_requested.connect(self.canvas.toggle_measurement_visible)
         self.inspector.delete_measurement_requested.connect(self.canvas.delete_measurement)
         self.inspector.rename_measurement_requested.connect(self.canvas.rename_measurement)
         self.inspector.clear_measurements_requested.connect(self.canvas.clear_measurements)
+        self.inspector.copy_measurements_requested.connect(self._on_copy_measurements)
+        self.inspector.export_measurements_csv_requested.connect(self._on_export_measurements_csv)
+        self.inspector.phase_analysis_changed.connect(self.canvas.set_phase_analysis)
+        self.inspector.phase_otsu_requested.connect(self.canvas.run_otsu_phase)
         self.inspector.annotation_options_changed.connect(self.canvas.set_annotation_options)
         self.inspector.show_annotations_changed.connect(self.canvas.set_show_annotations)
         self.inspector.select_annotation_requested.connect(self._on_inspector_select_annotation)
@@ -587,6 +727,7 @@ class MainWindow(QMainWindow):
         self.inspector.auto_valid_crop_requested.connect(self._on_auto_valid_crop)
         self.inspector.clear_crop_requested.connect(self.canvas.clear_crop)
         self.inspector.export_requested.connect(self.on_export_edited)
+        self.inspector.batch_export_requested.connect(self.on_open_batch_dialog)
 
         center_row.addWidget(self.canvas, 1)
         center_row.addWidget(self.inspector)
@@ -640,20 +781,42 @@ class MainWindow(QMainWindow):
         super().resizeEvent(event)
         self._update_toolbar_compactness()
 
-    def _update_toolbar_compactness(self):
-        """Auto-switch toolbar buttons between icon+text and crisp icon-only when narrow so buttons NEVER squish."""
+    def _update_toolbar_compactness(self, force=False):
+        """Auto-switch toolbar buttons between icon+text, compact, and ultra-compact so buttons NEVER overlap."""
         right_w = self.width() - 296
-        # Full icon+text toolbar with annotate + eraser + update needs ~1160px; fold cleanly below 1160px
-        want_compact = right_w < 1160
-        if want_compact != self._compact_toolbar:
+        # English labels are slightly wider than Chinese labels
+        thresh = 1380 if i18n.is_en() else 1270
+        want_compact = right_w < thresh
+        want_ultra = right_w < 890
+        if force or want_compact != self._compact_toolbar or want_ultra != self._ultra_toolbar:
             self._compact_toolbar = want_compact
-            for btn, full_text in self._responsive_buttons:
-                btn.setText("" if want_compact else full_text)
+            self._ultra_toolbar = want_ultra
+            tb_lay = self._topbar.layout()
+            if want_ultra:
+                tb_lay.setContentsMargins(10, 0, 10, 0)
+                tb_lay.setSpacing(5)
+            elif want_compact:
+                tb_lay.setContentsMargins(12, 0, 12, 0)
+                tb_lay.setSpacing(8)
+            else:
+                tb_lay.setContentsMargins(16, 0, 16, 0)
+                tb_lay.setSpacing(10)
+            self.lbl_viewport_title.setVisible(not want_ultra)
+            self._title_divider.setVisible(not want_ultra)
+
+            icon_btn_w = 24 if want_ultra else 28
+            for fixed_btn in (self.btn_zoom_out, self.btn_zoom_in, self.btn_undo, self.btn_redo):
+                fixed_btn.setFixedWidth(icon_btn_w)
+
+            tool_w = 26 if want_ultra else 30
+            sec_w = 30 if want_ultra else 34
+            for btn, key in self._responsive_buttons:
+                btn.setText("" if want_compact else tr(key))
                 btn.setProperty("compact", "true" if want_compact else "false")
                 btn.style().unpolish(btn)
                 btn.style().polish(btn)
                 if want_compact:
-                    btn.setFixedWidth(30 if btn.objectName() == "ToolBtn" else 34)
+                    btn.setFixedWidth(tool_w if btn.objectName() == "ToolBtn" else sec_w)
                 else:
                     btn.setMinimumWidth(0)
                     btn.setMaximumWidth(16777215)
@@ -708,7 +871,7 @@ class MainWindow(QMainWindow):
         if checked:
             self.inspector.setVisible(True)
             self._inspector_anim.setStartValue(self.inspector.maximumWidth())
-            self._inspector_anim.setEndValue(268)
+            self._inspector_anim.setEndValue(292)
             self._inspector_anim.start()
         else:
             self._inspector_anim.setStartValue(self.inspector.maximumWidth())
@@ -782,7 +945,7 @@ class MainWindow(QMainWindow):
         try:
             os.startfile(path)
         except OSError as e:
-            QMessageBox.warning(self, "无法打开", f"无法用系统默认程序打开：\n{path}\n\n{e}")
+            QMessageBox.warning(self, tr("msg.open_fail_title"), tr("msg.open_fail_body", path=path, err=e))
 
     def _on_open_tile_file(self, tile_name):
         if 0 <= self.selected_idx < len(self.folders):
@@ -791,7 +954,10 @@ class MainWindow(QMainWindow):
                 self._safe_startfile(full_tile)
 
     def _is_stitching(self):
-        return bool(self.worker and self.worker.isRunning())
+        return bool(
+            (self.worker and self.worker.isRunning())
+            or (self.reblend_worker and self.reblend_worker.isRunning())
+        )
 
     def _is_exporting(self):
         return bool(self.export_worker and self.export_worker.isRunning())
@@ -799,28 +965,392 @@ class MainWindow(QMainWindow):
     def _is_busy(self):
         return self._is_stitching() or self._is_exporting()
 
+    def _apply_saved_preferences(self):
+        p = self._prefs or {}
+        out_dir = str(p.get("out_dir") or "").strip()
+        if out_dir and os.path.isdir(out_dir):
+            self.edit_out.setText(out_dir)
+        fmt = str(p.get("out_format") or "jpg").lower()
+        if fmt in ("jpg", "png", "tif"):
+            self.fmt_control.set_value(fmt)
+        self.sw_preview.setChecked(bool(p.get("save_preview", True)))
+        self.sw_crop.setChecked(bool(p.get("crop_black", False)))
+        self.sw_flat_field.setChecked(bool(p.get("flat_field", True)))
+        self.inspector.apply_calibration_pref(
+            str(p.get("last_preset") or ""),
+            p.get("last_um_per_px"),
+        )
+
+    def _save_preferences(self):
+        preset, um_val = self.inspector.calibration_pref()
+        save_app_settings({
+            "theme": self._theme_mode,
+            "lang": self._lang,
+            "window_w": int(self.width()),
+            "window_h": int(self.height()),
+            "out_dir": self.edit_out.text().strip(),
+            "out_format": self.fmt_control.value(),
+            "save_preview": self.sw_preview.isChecked(),
+            "crop_black": self.sw_crop.isChecked(),
+            "flat_field": self.sw_flat_field.isChecked(),
+            "last_preset": preset,
+            "last_um_per_px": um_val,
+        })
+
+    def _on_inspector_scale_bar_changed(self, show, um_per_px, bar_um, pos, style, color):
+        self.canvas.set_scale_bar(show, um_per_px, bar_um, pos, style, color)
+        self._schedule_project_save()
+
+    def _on_history_changed(self, can_undo, can_redo):
+        has_img = self.canvas.has_image() and not self._is_busy()
+        self.btn_undo.setEnabled(bool(can_undo) and has_img)
+        self.btn_redo.setEnabled(bool(can_redo) and has_img)
+
+    def _on_history_restored(self, state):
+        self.inspector.set_adjustments_ui(
+            state.get("brightness", 0),
+            state.get("contrast", 1.0),
+            state.get("sharpness", 0.0),
+            state.get("auto_wb", False),
+            state.get("clahe", 0.0),
+        )
+        self.inspector.update_angle(state.get("rotation_deg", 0.0))
+        self.inspector.update_crop(state.get("crop_rect", None))
+        self.inspector.update_scale_bar_custom_pos(state.get("scale_bar_custom_pos", None))
+        self._sync_grid_button_state()
+
+    def _on_copy_measurements(self):
+        meas = self.canvas.measurements()
+        if not meas:
+            return
+        sample_name = self.results[self.selected_idx]["sample"] if self.selected_idx in self.results else ""
+        _, um_px, *_ = self.inspector.scale_bar_values()
+        tsv = build_measurements_table(meas, um_px, format_length_um, sample_name=sample_name, delimiter="\t")
+        QApplication.clipboard().setText(tsv)
+        if not self._is_busy():
+            self.lbl_status.setText(tr("msg.copied_meas"))
+
+    def _on_export_measurements_csv(self):
+        meas = self.canvas.measurements()
+        if not meas:
+            return
+        res = self.results.get(self.selected_idx)
+        sample_name = res["sample"] if res else "measurements"
+        default_dir = os.path.dirname(res["full_path"]) if (res and res.get("full_path")) else ""
+        default_path = os.path.join(default_dir, f"{sample_name}_measurements.csv")
+        dst, _ = QFileDialog.getSaveFileName(self, tr("msg.export_csv_title"), default_path, tr("msg.csv_filter"))
+        if not dst:
+            return
+        if not dst.lower().endswith(".csv"):
+            dst += ".csv"
+        _, um_px, *_ = self.inspector.scale_bar_values()
+        csv_text = build_measurements_table(meas, um_px, format_length_um, sample_name=sample_name, delimiter=",")
+        try:
+            with open(dst, "w", encoding="utf-8-sig", newline="") as f:
+                f.write(csv_text)
+            if not self._is_busy():
+                self.lbl_status.setText(tr("msg.exported_file", name=os.path.basename(dst)))
+        except Exception as e:
+            QMessageBox.warning(self, tr("msg.export_failed"), str(e))
+
+    def on_undo(self):
+        if not self._is_busy():
+            self.canvas.undo()
+
+    def on_redo(self):
+        if not self._is_busy():
+            self.canvas.redo()
+
+    def _on_canvas_image_loaded(self, ready):
+        loading = self.canvas.is_loading_image()
+        self.inspector.setEnabled(not loading)
+        if not ready:
+            self._set_viewport_tools_enabled(False)
+            return
+        self.canvas.set_scale_bar(*self.inspector.scale_bar_values(), preserve_custom_pos=True)
+        self.canvas.set_measurement_kind(self.inspector.measurement_kind())
+        self.canvas.set_measurement_options(*self.inspector.measurement_options(), apply_to_selected=False)
+        self.canvas.set_annotation_options(*self.inspector.annotation_options(), apply_to_selected=False)
+        self.canvas.set_eraser_options(*self.inspector.eraser_options())
+        self.inspector.update_scale_bar_custom_pos(self.canvas.scale_bar_custom_pos())
+        self._set_viewport_tools_enabled(self.canvas.has_image())
+
+    def _on_canvas_image_load_failed(self, path):
+        self.inspector.setEnabled(True)
+        self._set_viewport_tools_enabled(False)
+        fname = os.path.basename(path) if path else ""
+        self.lbl_status.setText(tr("msg.img_load_fail_status", name=fname))
+        QMessageBox.warning(self, tr("msg.img_load_fail_title"), tr("msg.img_load_fail_body", path=path))
+
+    def _on_ai_inpaint_busy(self, busy):
+        self._ai_busy = bool(busy)
+        t = theme.current
+        if not self._is_running:
+            self._engine_dot.setStyleSheet(
+                f"background-color: {t['ACCENT_AMBER'] if busy else t['SEMANTIC_OK']}; border-radius: 3px;"
+            )
+            self._engine_lbl.setText(tr("app.ai_busy") if busy else tr("app.ready"))
+            self._logo_box.set_busy(busy)
+
+    def _schedule_project_save(self):
+        if self.selected_idx in self.results and self.canvas.has_image():
+            key = self._folder_key(self.selected_idx)
+            if key:
+                self._dirty_project_keys.add(key)
+            self._autosave_timer.start()
+
+    def _flush_current_project(self):
+        self._autosave_timer.stop()
+        if self.selected_idx in self.results and self.canvas.has_image():
+            key = self._folder_key(self.selected_idx)
+            # Only cache/write project state when user actually edited this specimen in-session
+            # (protects untouched disk projects and prevents unedited viewed specimens leaking scale_bar into batch export)
+            if key and key in self._dirty_project_keys:
+                state = self.canvas.export_state()
+                state["scale_bar"] = self.inspector.scale_bar_state_dict()
+                self.edit_states[key] = state
+                save_project(self.results[self.selected_idx], state)
+
+    def on_show_shortcuts(self):
+        dlg = ShortcutsDialog(self)
+        dlg.exec_()
+        dlg.deleteLater()
+
+    def on_open_batch_dialog(self):
+        if self._is_busy() or not self.results:
+            return
+        self._flush_current_project()
+        default_dir = self.edit_out.text().strip()
+        dlg = BatchExportDialog(
+            ready_count=len(self.results),
+            default_out_dir=default_dir,
+            default_fmt=self.fmt_control.value(),
+            build_jobs_cb=self._build_batch_export_jobs,
+            parent=self,
+        )
+        dlg.apply_only_requested.connect(self._apply_batch_settings_to_all)
+        dlg.exec_()
+        dlg.deleteLater()
+
+    def _merge_batch_state_for(self, idx, opts):
+        res = self.results[idx]
+        key = self._folder_key(idx)
+        # Only prefer in-memory edit_states if the user actually edited this specimen in-session;
+        # otherwise preserve untouched disk project state (e.g. after viewing clean original via "打开原图")
+        if key and key in self._dirty_project_keys and key in self.edit_states:
+            base_st = dict(self.edit_states[key])
+        else:
+            base_st = dict(load_project(res) or self.edit_states.get(key) or {})
+        if opts.get("apply_scale"):
+            base_st["scale_bar"] = self.inspector.scale_bar_state_dict()
+        if opts.get("apply_tone"):
+            b, c, s, wb, cl = self.inspector.adjustment_values()
+            base_st["brightness"] = b
+            base_st["contrast"] = c
+            base_st["sharpness"] = s
+            base_st["auto_wb"] = wb
+            base_st["clahe"] = cl
+        return base_st
+
+    def _apply_batch_settings_to_all(self, opts):
+        count = 0
+        for idx in sorted(self.results.keys()):
+            key = self._folder_key(idx)
+            merged = self._merge_batch_state_for(idx, opts)
+            if key:
+                self.edit_states[key] = merged
+                self._prompted_project_keys.add(key)
+                self._dirty_project_keys.add(key)
+            save_project(self.results[idx], merged)
+            count += 1
+        if self.selected_idx in self.results:
+            self._show_result(self.results[self.selected_idx])
+        self.lbl_status.setText(tr("msg.batch_applied", n=count))
+
+    def _build_batch_export_jobs(self, opts):
+        jobs = []
+        for idx in sorted(self.results.keys()):
+            res = self.results[idx]
+            merged = self._merge_batch_state_for(idx, opts)
+            jobs.append((res["sample"], res["full_path"], merged))
+        return jobs
+
+    def _on_reblend_tiles_requested(self, nudged_boxes):
+        if self._is_busy() or self.selected_idx not in self.results:
+            return
+        idx = self.selected_idx
+        if self.rows[idx].is_single:
+            return
+        # Flush unsaved edits before reblending and lock canvas/inspector until reblend finishes
+        self._flush_current_project()
+        folder = self.folders[idx]
+        old_res = self.results[idx]
+        out_dir = os.path.dirname(os.path.abspath(old_res["full_path"]))
+        self._reblend_ctx = {
+            "row": idx,
+            "key": self._folder_key(idx),
+            "old_boxes": [dict(tb) for tb in nudged_boxes],
+            "old_size": (int(old_res["canvas_w"]), int(old_res["canvas_h"])),
+        }
+        self._set_running(True)
+        self.canvas.setEnabled(False)
+        self.inspector.setEnabled(False)
+        self.lbl_status.setText(tr("msg.reblending"))
+        self.progress_bar.setValue(0)
+        self.reblend_worker = ReblendWorker(
+            row_idx=idx,
+            folder_path=folder,
+            tile_boxes=nudged_boxes,
+            out_dir=out_dir,
+            out_format=self.fmt_control.value(),
+            save_preview=self.sw_preview.isChecked(),
+            flat_field=self.sw_flat_field.isChecked(),
+        )
+        self.reblend_worker.progress.connect(lambda pct, msg, r=idx: self.on_item_progress(r, pct, msg))
+        self.reblend_worker.finished_ok.connect(self._on_reblend_finished)
+        self.reblend_worker.cancelled.connect(self._on_reblend_cancelled)
+        self.reblend_worker.failed.connect(self._on_reblend_failed)
+        self.reblend_worker.start()
+
+    def _shift_state_after_reblend(self, st, dx, dy, new_w, new_h, old_w=None, old_h=None):
+        """Translate overlays by exact origin shift in (possibly rotated) coordinates and clamp crop_rect."""
+        if not isinstance(st, dict):
+            return st
+        out = dict(st)
+        rot = float(out.get("rotation_deg", 0.0))
+        if abs(rot) < 1e-3:
+            ox, oy = float(dx), float(dy)
+            bw, bh = int(new_w), int(new_h)
+        else:
+            ow = int(new_w if old_w is None else old_w)
+            oh = int(new_h if old_h is None else old_h)
+            old_rw, old_rh = get_rotated_bounds(ow, oh, rot)
+            bw, bh = get_rotated_bounds(int(new_w), int(new_h), rot)
+            du = float(dx) - (float(new_w) - float(ow)) * 0.5
+            dv = float(dy) - (float(new_h) - float(oh)) * 0.5
+            rad = math.radians(rot)
+            cos_a, sin_a = math.cos(rad), math.sin(rad)
+            ox = cos_a * du + sin_a * dv + (float(bw) - float(old_rw)) * 0.5
+            oy = -sin_a * du + cos_a * dv + (float(bh) - float(old_rh)) * 0.5
+
+        if abs(ox) > 1e-3 or abs(oy) > 1e-3:
+            new_meas = []
+            for m in (out.get("measurements") or []):
+                nm = dict(m)
+                nm["x1"] = float(nm.get("x1", 0.0)) + ox
+                nm["y1"] = float(nm.get("y1", 0.0)) + oy
+                nm["x2"] = float(nm.get("x2", 0.0)) + ox
+                nm["y2"] = float(nm.get("y2", 0.0)) + oy
+                if nm.get("points"):
+                    nm["points"] = [(float(px) + ox, float(py) + oy) for (px, py) in nm["points"]]
+                new_meas.append(nm)
+            out["measurements"] = new_meas
+
+            new_ann = []
+            for a in (out.get("annotations") or []):
+                na = dict(a)
+                na["x"] = float(na.get("x", 0.0)) + ox
+                na["y"] = float(na.get("y", 0.0)) + oy
+                na["tx"] = float(na.get("tx", 0.0)) + ox
+                na["ty"] = float(na.get("ty", 0.0)) + oy
+                new_ann.append(na)
+            out["annotations"] = new_ann
+
+            new_er = []
+            for er in (out.get("eraser_strokes") or []):
+                ner = dict(er)
+                ner["points"] = [(float(px) + ox, float(py) + oy) for (px, py) in (er.get("points") or [])]
+                new_er.append(ner)
+            out["eraser_strokes"] = new_er
+
+        cr = out.get("crop_rect")
+        if cr is not None and len(cr) == 4:
+            cx1 = max(0.0, min(float(bw), float(cr[0]) + ox))
+            cy1 = max(0.0, min(float(bh), float(cr[1]) + oy))
+            cx2 = max(0.0, min(float(bw), float(cr[2]) + ox))
+            cy2 = max(0.0, min(float(bh), float(cr[3]) + oy))
+            out["crop_rect"] = (cx1, cy1, cx2, cy2) if (cx2 - cx1 > 20.0 and cy2 - cy1 > 20.0) else None
+        return out
+
+    def _on_reblend_finished(self, row, res):
+        self.canvas.setEnabled(True)
+        self.inspector.setEnabled(True)
+        self._set_running(False)
+        ctx = getattr(self, "_reblend_ctx", None) or {}
+        self._reblend_ctx = None
+        self.results[row] = res
+        key = self._folder_key(row)
+        if key and key in self.edit_states:
+            old_boxes = ctx.get("old_boxes") or []
+            old_w, old_h = ctx.get("old_size", (res["canvas_w"], res["canvas_h"]))
+            dx = -min(float(tb["x"]) for tb in old_boxes) if old_boxes else 0.0
+            dy = -min(float(tb["y"]) for tb in old_boxes) if old_boxes else 0.0
+            shifted = self._shift_state_after_reblend(
+                self.edit_states[key], dx, dy, res["canvas_w"], res["canvas_h"], old_w=old_w, old_h=old_h
+            )
+            self.edit_states[key] = shifted
+            if key in self._dirty_project_keys:
+                save_project(res, shifted)
+        rw = self.rows[row]
+        rw.set_state("done", tr("row.reblended"), tr("row.tiles_n", n=rw.tile_count), 100)
+        self.lbl_status.setText(tr("msg.reblend_done", name=rw.name, s=res["elapsed_s"]))
+        if self.selected_idx == row:
+            self._show_result(res)
+
+    def _on_reblend_cancelled(self, row):
+        self.canvas.setEnabled(True)
+        self.inspector.setEnabled(True)
+        self._reblend_ctx = None
+        self._set_running(False)
+        if 0 <= row < len(self.rows):
+            rw = self.rows[row]
+            rw.set_state("done", tr("row.cancelled"), tr("row.tiles_n", n=rw.tile_count), 100)
+        self.lbl_status.setText(tr("msg.reblend_cancelled"))
+
+    def _on_reblend_failed(self, row, err):
+        self.canvas.setEnabled(True)
+        self.inspector.setEnabled(True)
+        self._reblend_ctx = None
+        self._set_running(False)
+        self.lbl_status.setText(tr("msg.reblend_fail_status", err=err))
+        QMessageBox.warning(self, tr("msg.reblend_fail_title"), err)
+
     def closeEvent(self, event):
         if self._is_busy():
+            self._is_closing = True
             ret = QMessageBox.question(
-                self, "后台任务正在运行",
-                "当前有拼接或高清导出任务正在后台运行。\n确定要安全停止并退出吗？",
+                self, tr("msg.busy_exit_title"),
+                tr("msg.busy_exit_body"),
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No
             )
             if ret != QMessageBox.Yes:
+                self._is_closing = False
+                if not self._is_exporting() and self.inspector.btn_export.text() == tr("ins.exporting"):
+                    self._restore_after_export()
                 event.ignore()
                 return
             still_running = False
-            if self._is_stitching():
+            if self.worker and self.worker.isRunning():
                 self.worker.cancel()
                 if not self.worker.wait(15000):
                     still_running = True
+            if self.reblend_worker and self.reblend_worker.isRunning():
+                self.reblend_worker.cancel()
+                if not self.reblend_worker.wait(15000):
+                    still_running = True
             if self._is_exporting():
+                self.export_worker.cancel()
                 if not self.export_worker.wait(15000):
                     still_running = True
             if still_running:
-                QMessageBox.information(self, "正在收尾写盘", "后台写盘尚未完全结束，请稍候片刻再关闭窗口。")
+                self._is_closing = False
+                QMessageBox.information(self, tr("msg.busy_wait_title"), tr("msg.busy_wait_body"))
                 event.ignore()
                 return
+        self._is_closing = True
+        self._flush_current_project()
+        self._save_preferences()
+        self.canvas.shutdown_workers()
         if self._update_worker:
             self._update_worker.cancel()
         event.accept()
@@ -834,9 +1364,9 @@ class MainWindow(QMainWindow):
         if not can_grid and self.btn_toggle_grid.isChecked():
             self.btn_toggle_grid.setChecked(False)
         if not has_boxes and self.canvas.has_image():
-            self.btn_toggle_grid.setToolTip("旧成图无瓦片元数据，重新拼接后可查看拼缝网格")
+            self.btn_toggle_grid.setToolTip(tr("tb.grid_no_meta_tip"))
         else:
-            self.btn_toggle_grid.setToolTip("叠加显示每张原图视野边界与编号（点击可选中单块，右键打开原图，支持旋转状态）")
+            self.btn_toggle_grid.setToolTip(tr("tb.grid_tip"))
 
     def _on_auto_valid_crop(self):
         if not self.canvas.has_image():
@@ -865,7 +1395,7 @@ class MainWindow(QMainWindow):
         return isinstance(fw, (QLineEdit,)) or (fw is not None and fw.inherits("QAbstractSpinBox"))
 
     def keyPressEvent(self, event):
-        if self._is_exporting():
+        if self._is_busy():
             event.ignore()
             return
         if event.key() == Qt.Key_Escape:
@@ -881,11 +1411,46 @@ class MainWindow(QMainWindow):
                     self.set_tool_mode("pan", auto_open_inspector=False)
             event.accept()
             return
-        if event.modifiers() == Qt.ControlModifier and event.key() == Qt.Key_Z and not self._is_text_input_focused():
-            if self.canvas.undo_last_action():
+        if (
+            event.modifiers() == Qt.ControlModifier
+            and event.key() == Qt.Key_Z
+            and not self._is_text_input_focused()
+        ):
+            if self.canvas.undo():
                 event.accept()
                 return
+        if (
+            (
+                (event.modifiers() == Qt.ControlModifier and event.key() == Qt.Key_Y)
+                or (event.modifiers() == (Qt.ControlModifier | Qt.ShiftModifier) and event.key() == Qt.Key_Z)
+            )
+            and not self._is_text_input_focused()
+        ):
+            if self.canvas.redo():
+                event.accept()
+                return
+        if event.key() == Qt.Key_F1:
+            self.on_show_shortcuts()
+            event.accept()
+            return
         if not self._is_text_input_focused():
+            if event.key() in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down):
+                step = 5.0 if (event.modifiers() & Qt.ShiftModifier) else 1.0
+                dx = -step if event.key() == Qt.Key_Left else (step if event.key() == Qt.Key_Right else 0.0)
+                dy = -step if event.key() == Qt.Key_Up else (step if event.key() == Qt.Key_Down else 0.0)
+                if self.canvas.nudge_selected_tile(dx, dy):
+                    if not self._is_busy():
+                        self.lbl_status.setText(tr("msg.tile_nudged"))
+                    event.accept()
+                    return
+            if event.key() in (Qt.Key_Return, Qt.Key_Enter) and self._tool_mode == "measure":
+                if self.canvas._meas_kind == "polygon" and len(self.canvas._poly_pts) >= 3:
+                    self.canvas._commit_new_polygon(list(self.canvas._poly_pts))
+                    self.canvas._poly_pts = []
+                    self.canvas._draw_curr_full = None
+                    self.canvas.update()
+                    event.accept()
+                    return
             if event.key() == Qt.Key_Space and not event.isAutoRepeat():
                 self.canvas.set_temp_pan(True)
                 event.accept()
@@ -914,9 +1479,97 @@ class MainWindow(QMainWindow):
     def changeEvent(self, event):
         if event.type() == QEvent.ActivationChange and not self.isActiveWindow():
             self.canvas.set_temp_pan(False)
+            self.canvas.set_compare_original(False)
+            if hasattr(self.inspector, "btn_compare"):
+                self.inspector.btn_compare.setDown(False)
         super().changeEvent(event)
 
-    # ==================== THEME SWITCHING ====================
+    # ==================== THEME & LANGUAGE SWITCHING ====================
+    def on_toggle_lang(self):
+        next_lang = "en" if self._lang == "zh" else "zh"
+        self._lang = i18n.set_lang(next_lang, QApplication.instance())
+        self.retranslate_ui()
+        self._save_preferences()
+
+    def retranslate_ui(self):
+        """Hot-retranslate the entire workspace (sidebar, toolbar, inspector, canvas, rows, footer) without restart."""
+        self.setWindowTitle(tr("app.title"))
+        self._lbl_brand_title.setText(tr("app.title"))
+        if self._is_running:
+            self._engine_lbl.setText(tr("app.stitching"))
+        elif self._is_exporting():
+            self._engine_lbl.setText(tr("app.exporting"))
+        elif self._ai_busy:
+            self._engine_lbl.setText(tr("app.ai_busy"))
+        else:
+            self._engine_lbl.setText(tr("app.ready"))
+
+        self.drop_zone.retranslate_ui()
+        self.btn_add_folder.setText(tr("sb.add_folder"))
+        self.btn_add_folder.setToolTip(tr("sb.add_folder_tip"))
+        self.btn_add_images.setText(tr("sb.add_images"))
+        self.btn_add_images.setToolTip(tr("sb.add_images_tip"))
+        self.lbl_queue_title.setText(tr("sb.queue_title"))
+        self.btn_clear.setText(tr("sb.clear"))
+        self._update_queue_counter()
+        self._lbl_output_title.setText(tr("sb.output_settings"))
+        self.edit_out.setPlaceholderText(tr("sb.out_placeholder"))
+        self.btn_browse_out.setText(tr("sb.browse"))
+        self._t1_lbl.setText(tr("sb.preview_img"))
+        self._t2_lbl.setText(tr("sb.crop_black"))
+        self._t3_lbl.setText(tr("sb.flat_field"))
+        self._t3_lbl.setToolTip(tr("sb.flat_field_tip"))
+        self.sw_flat_field.setToolTip(tr("sb.flat_field_tip"))
+        self.btn_start.setText(tr("sb.start_stitch"))
+        self.btn_stop.setText(tr("sb.stop"))
+        if not self._is_busy() and self.lbl_status.text() in ("就绪", "Ready", ""):
+            self.lbl_status.setText(tr("app.ready"))
+        self._logo_box.retranslate_ui()
+
+        if self.selected_idx < 0 or self.selected_idx >= len(self.rows):
+            self.lbl_viewport_title.setText(tr("app.no_specimen"))
+
+        self.btn_zoom_out.setToolTip(tr("tb.zoom_out_tip"))
+        self.btn_zoom_100.setToolTip(tr("tb.zoom_100_tip"))
+        self.btn_zoom_in.setToolTip(tr("tb.zoom_in_tip"))
+        self.btn_fit.setToolTip(tr("tb.fit_tip"))
+        self.btn_mode_pan.setToolTip(tr("tb.pan_tip"))
+        self.btn_mode_measure.setToolTip(tr("tb.measure_tip"))
+        self.btn_mode_annotate.setToolTip(tr("tb.annotate_tip"))
+        self.btn_mode_eraser.setToolTip(tr("tb.eraser_tip"))
+        self.btn_mode_level.setToolTip(tr("tb.level_tip"))
+        self.btn_mode_crop.setToolTip(tr("tb.crop_tip"))
+        self.btn_undo.setToolTip(tr("tb.undo_tip"))
+        self.btn_redo.setToolTip(tr("tb.redo_tip"))
+        self.btn_inspector.setToolTip(tr("tb.inspector_tip"))
+        self.btn_open_img.setToolTip(tr("tb.open_img_tip"))
+        self.btn_open_dir.setToolTip(tr("tb.open_dir_tip"))
+        self.btn_lang.setText(tr("app.lang_btn"))
+        self.btn_lang.setToolTip(tr("app.lang_tooltip"))
+        self.btn_help.setToolTip(tr("tb.help_tip"))
+        self._refresh_update_button_badge()
+        self._sync_grid_button_state()
+        self._refresh_theme_tooltip()
+
+        metric_keys = ("ft.res", "ft.edges", "ft.mean_err", "ft.max_err", "ft.elapsed")
+        for (lbl, _val, _acc), k in zip(self._metric_items, metric_keys):
+            lbl.setText(tr(k))
+        if self.selected_idx in self.results:
+            edges = self.results[self.selected_idx].get("edges")
+            self._m_edges[1].setText(tr("ft.edges_val", n=edges) if edges else "—")
+
+        self._update_toolbar_compactness(force=True)
+        self.inspector.retranslate_ui()
+        if self._is_exporting():
+            self.inspector.btn_export.setText(tr("ins.exporting"))
+        self.canvas.retranslate_ui()
+        for rw in self.rows:
+            rw.retranslate_ui()
+
+    def _refresh_theme_tooltip(self):
+        t_key = {"cow": "theme.cow", "light": "theme.light", "dark": "theme.dark"}.get(self._theme_mode, "theme.cow")
+        self.btn_theme.setToolTip(tr("tb.theme_tip", name=tr(t_key)))
+
     def on_toggle_theme(self):
         order = ["cow", "light", "dark"]
         idx = order.index(self._theme_mode) if self._theme_mode in order else 0
@@ -937,12 +1590,13 @@ class MainWindow(QMainWindow):
             self._logo_box.set_pixmap(pm)
         else:
             self._logo_box.set_pixmap(make_icon("reticle", t["ACCENT_AMBER"], 24).pixmap(24, 24))
+        busy_dot = self._is_running or self._ai_busy or self._is_exporting()
         self._engine_dot.setStyleSheet(
-            f"background-color: {t['ACCENT_AMBER'] if self._is_running else t['SEMANTIC_OK']}; border-radius: 3px;"
+            f"background-color: {t['ACCENT_AMBER'] if busy_dot else t['SEMANTIC_OK']}; border-radius: 3px;"
         )
         self._engine_lbl.setStyleSheet(f"color: {t['TEXT_MUTED']}; font-size: 11px;")
 
-        for lbl in (self._t1_lbl, self._t2_lbl):
+        for lbl in (self._t1_lbl, self._t2_lbl, self._t3_lbl):
             lbl.setStyleSheet(f"color: {t['TEXT_PRIMARY']}; font-size: 12px;")
         self.lbl_status.setStyleSheet(f"color: {t['TEXT_SECONDARY']}; font-size: 11px;")
         self.lbl_progress_count.setStyleSheet(
@@ -969,20 +1623,22 @@ class MainWindow(QMainWindow):
         self.btn_mode_level.setIcon(make_icon("level", ink, 14))
         self.btn_mode_crop.setIcon(make_icon("crop", ink, 14))
         self.btn_toggle_grid.setIcon(make_icon("grid", ink, 14))
+        self.btn_undo.setIcon(make_icon("undo", ink, 14))
+        self.btn_redo.setIcon(make_icon("redo", ink, 14))
         self.btn_inspector.setIcon(make_icon("sliders", ink, 14))
         self.btn_open_img.setIcon(make_icon("external", ink, 14))
         self.btn_open_dir.setIcon(make_icon("folder_open", ink, 14))
+        self.btn_help.setIcon(make_icon("help", ink, 16))
         self.btn_update.setIcon(make_icon("update", t["ACCENT_AMBER"] if self._pending_update else ink, 16))
 
         if mode == "cow":
             self.btn_theme.setIcon(make_icon("palette", t["ACCENT_AMBER"], 16))
-            self.btn_theme.setToolTip("当前：暖奶牛工坊 · 点击切回原版浅色实验室模式")
         elif mode == "light":
             self.btn_theme.setIcon(make_icon("moon", ink, 16))
-            self.btn_theme.setToolTip("当前：原版浅色实验室 · 点击切换到深色工业暗房模式")
         else:
             self.btn_theme.setIcon(make_icon("sun", t["ACCENT_AMBER"], 16))
-            self.btn_theme.setToolTip("当前：原版深色工业暗房 · 点击切换到暖奶牛工坊模式")
+        self._refresh_theme_tooltip()
+        self.btn_lang.setStyleSheet(f"color: {ink}; font-size: 11px; font-weight: 600;")
 
         for lbl, val, accent in self._metric_items:
             lbl.setStyleSheet(f"color: {t['TEXT_MUTED']}; font-size: 11px;")
@@ -993,6 +1649,7 @@ class MainWindow(QMainWindow):
         self.fmt_control.apply_theme()
         self.sw_preview.apply_theme()
         self.sw_crop.apply_theme()
+        self.sw_flat_field.apply_theme()
         self.canvas.apply_theme()
         self.inspector.apply_theme()
         for rw in self.rows:
@@ -1004,11 +1661,11 @@ class MainWindow(QMainWindow):
             if manual:
                 self._update_check_manual = True
                 if not self._is_busy():
-                    self.lbl_status.setText("正在检查更新")
+                    self.lbl_status.setText(tr("msg.upd_checking"))
             return
         self._update_check_manual = bool(manual)
         if manual and not self._is_busy():
-            self.lbl_status.setText("正在检查更新")
+            self.lbl_status.setText(tr("msg.upd_checking"))
         self._update_worker = UpdateCheckWorker(current_version=APP_VERSION)
         self._update_worker.update_available.connect(self._on_update_available)
         self._update_worker.up_to_date.connect(self._on_up_to_date)
@@ -1032,9 +1689,9 @@ class MainWindow(QMainWindow):
         self.btn_update.style().polish(self.btn_update)
         self.btn_update.setIcon(make_icon("update", t["ACCENT_AMBER"] if has_upd else t["TEXT_PRIMARY"], 16))
         if has_upd:
-            self.btn_update.setToolTip(f"发现新版本 {self._pending_update.get('tag', '')} · 点击更新")
+            self.btn_update.setToolTip(tr("tb.update_avail_tip", tag=self._pending_update.get("tag", "")))
         else:
-            self.btn_update.setToolTip(f"检查更新 · v{APP_VERSION}")
+            self.btn_update.setToolTip(tr("tb.update_tip", ver=APP_VERSION))
 
     def _on_update_available(self, info):
         tag = info.get("tag", "")
@@ -1043,34 +1700,34 @@ class MainWindow(QMainWindow):
         self._pending_update = info
         self._refresh_update_button_badge()
         if not self._is_busy():
-            self.lbl_status.setText(f"发现新版本 {tag}")
+            self.lbl_status.setText(tr("msg.upd_avail_status", tag=tag))
         if self._update_check_manual:
             self._open_update_dialog(info)
 
     def _on_up_to_date(self, latest_tag):
         if self._update_check_manual:
             if not self._is_busy():
-                self.lbl_status.setText("就绪")
-            QMessageBox.information(self, "已是最新版", f"当前 v{APP_VERSION} 已是最新版本。")
+                self.lbl_status.setText(tr("app.ready"))
+            QMessageBox.information(self, tr("msg.upd_latest_title"), tr("msg.upd_latest_body", ver=APP_VERSION))
 
     def _on_update_check_failed(self, err):
         if self._update_check_manual:
             if not self._is_busy():
-                self.lbl_status.setText("就绪")
-            QMessageBox.warning(self, "检查更新失败", f"无法连接 GitHub 获取最新版本：\n{err}")
+                self.lbl_status.setText(tr("app.ready"))
+            QMessageBox.warning(self, tr("msg.upd_fail_title"), tr("msg.upd_fail_body", err=err))
 
     def _open_update_dialog(self, info):
         dlg = UpdateDialog(info, can_restart_cb=lambda: not self._is_busy(), parent=self)
         ignored = []
         dlg.ignored_requested.connect(lambda tag: ignored.append(tag))
-        dlg.restart_requested.connect(QApplication.instance().quit)
+        dlg.restart_requested.connect(self.close)
         dlg.exec_()
         dlg.deleteLater()
         if ignored:
             self._pending_update = None
             self._refresh_update_button_badge()
             if not self._is_busy():
-                self.lbl_status.setText("就绪")
+                self.lbl_status.setText(tr("app.ready"))
 
     def _set_viewport_tools_enabled(self, enabled):
         for btn in (
@@ -1079,8 +1736,11 @@ class MainWindow(QMainWindow):
             self.btn_mode_eraser, self.btn_mode_level, self.btn_mode_crop
         ):
             btn.setEnabled(enabled)
+        self.btn_undo.setEnabled(enabled and self.canvas.can_undo() and not self._is_busy())
+        self.btn_redo.setEnabled(enabled and self.canvas.can_redo() and not self._is_busy())
         self._sync_grid_button_state()
         self.inspector.btn_export.setEnabled(enabled and not self._is_busy())
+        self.inspector.btn_batch.setEnabled(bool(self.results) and not self._is_busy())
 
     def _on_canvas_zoom_changed(self, zoom, is_fit):
         self.btn_fit.setProperty("active", "true" if is_fit else "false")
@@ -1117,9 +1777,9 @@ class MainWindow(QMainWindow):
                 self.on_select_row(0)
         elif added == 0:
             if already > 0:
-                QMessageBox.information(self, "已在队列中", "拖入的图片或试样文件夹已经存在于当前队列中。")
+                QMessageBox.information(self, tr("msg.drop_dup_title"), tr("msg.drop_dup_body"))
             else:
-                QMessageBox.information(self, "未发现可用图片", "拖入的路径中未找到图片文件或试样目录。")
+                QMessageBox.information(self, tr("msg.drop_empty_title"), tr("msg.drop_empty_body"))
 
     def _try_load_existing_result(self, folder, out_dir):
         """If stitched image (or meta.json) already exists in out_dir, preload it for immediate inspection."""
@@ -1149,8 +1809,7 @@ class MainWindow(QMainWindow):
             if os.path.isfile(full_path):
                 prev_path = os.path.join(out_dir, f"{sample}_preview.jpg")
                 try:
-                    with Image.open(full_path) as im:
-                        cw, ch = im.size
+                    cw, ch = get_image_display_size(full_path)
                 except Exception:
                     return None
                 return {
@@ -1176,8 +1835,7 @@ class MainWindow(QMainWindow):
         if key in existing_keys:
             return 0, 1
         try:
-            with Image.open(norm) as im:
-                cw, ch = im.size
+            cw, ch = get_image_display_size(norm)
         except Exception:
             return 0, 0
         existing_keys.add(key)
@@ -1186,6 +1844,7 @@ class MainWindow(QMainWindow):
         sample_name = os.path.splitext(os.path.basename(norm))[0]
         row_w = SpecimenRowWidget(idx, sample_name, 1, norm, is_single=True)
         row_w.selected_signal.connect(self.on_select_row)
+        row_w.reset_edits_requested.connect(self.on_reset_specimen_edits)
         row_w.remove_requested.connect(self.on_remove_row)
         self.queue_layout.insertWidget(self.queue_layout.count() - 1, row_w)
         self.rows.append(row_w)
@@ -1206,7 +1865,7 @@ class MainWindow(QMainWindow):
             "is_single": True,
         }
         self.results[idx] = res
-        row_w.set_state("done", "单图", f"{cw:,}×{ch:,}", 100)
+        row_w.set_state("done", tr("row.single"), f"{cw:,}×{ch:,}", 100)
         return 1, 0
 
     def _add_path(self, path, return_dup=False, auto_select=True):
@@ -1249,6 +1908,7 @@ class MainWindow(QMainWindow):
                 row_w = SpecimenRowWidget(idx, name, cnt, f, is_single=False)
                 row_w.selected_signal.connect(self.on_select_row)
                 row_w.stitch_single_requested.connect(self.on_stitch_single)
+                row_w.reset_edits_requested.connect(self.on_reset_specimen_edits)
                 row_w.remove_requested.connect(self.on_remove_row)
                 self.queue_layout.insertWidget(self.queue_layout.count() - 1, row_w)
                 self.rows.append(row_w)
@@ -1259,8 +1919,8 @@ class MainWindow(QMainWindow):
                 if existing is not None:
                     self.results[idx] = existing
                     err = existing.get("mean_err_px")
-                    err_str = f"{err:.2f} px" if err is not None else "已有成图"
-                    row_w.set_state("done", err_str, f"{cnt} 张", 100)
+                    err_str = f"{err:.2f} px" if err is not None else tr("row.done")
+                    row_w.set_state("done", err_str, tr("row.tiles_n", n=cnt), 100)
 
         if added > 0:
             self._update_queue_counter()
@@ -1278,27 +1938,27 @@ class MainWindow(QMainWindow):
         if done > 0:
             self.lbl_queue_count.setText(f"{done} / {total}")
         else:
-            self.lbl_queue_count.setText(f"{total} 组")
+            self.lbl_queue_count.setText(tr("sb.queue_groups", n=total))
 
     # ==================== ACTIONS ====================
     def on_add_folder(self):
         if self._is_busy():
             return
-        folder = QFileDialog.getExistingDirectory(self, "选择试样文件夹（或包含多组试样的总目录）")
+        folder = QFileDialog.getExistingDirectory(self, tr("msg.pick_folder_title"))
         if folder:
             added, dup = self._add_path(folder, return_dup=True)
             if added == 0:
                 if dup > 0:
-                    QMessageBox.information(self, "已在队列中", "所选试样文件夹已经存在于当前队列中。")
+                    QMessageBox.information(self, tr("msg.drop_dup_title"), tr("msg.folder_dup_body"))
                 else:
-                    QMessageBox.information(self, "未发现可用图片", "所选目录中未找到图片文件或试样文件夹。")
+                    QMessageBox.information(self, tr("msg.drop_empty_title"), tr("msg.folder_empty_body"))
 
     def on_add_images(self):
         if self._is_busy():
             return
         files, _ = QFileDialog.getOpenFileNames(
-            self, "选择单张或多张图片直接导入标注", "",
-            "图像文件 (*.jpg *.jpeg *.png *.bmp *.tif *.tiff);;所有文件 (*.*)"
+            self, tr("msg.pick_images_title"), "",
+            tr("msg.img_filter")
         )
         if not files:
             return
@@ -1315,19 +1975,35 @@ class MainWindow(QMainWindow):
             self.on_select_row(last_single_idx)
         elif added == 0:
             if dup > 0:
-                QMessageBox.information(self, "已在队列中", "所选图片已经存在于当前队列中。")
+                QMessageBox.information(self, tr("msg.drop_dup_title"), tr("msg.img_dup_body"))
             else:
-                QMessageBox.information(self, "格式不支持", "所选文件不是受支持的图像格式。")
+                QMessageBox.information(self, tr("msg.img_unsup_title"), tr("msg.img_unsup_body"))
+
+    def on_reset_specimen_edits(self, idx):
+        if self._is_busy() or not (0 <= idx < len(self.folders)) or idx not in self.results:
+            return
+        key = self._folder_key(idx)
+        if key:
+            self.edit_states.pop(key, None)
+            self._dirty_project_keys.discard(key)
+            self._prompted_project_keys.add(key)
+        save_project(self.results[idx], {})
+        if self.selected_idx == idx:
+            self.inspector.apply_scale_bar_state({"show": False})
+            self._show_result(self.results[idx])
+        s_name = self.rows[idx].name if idx < len(self.rows) else self.results[idx].get("sample", "")
+        self.lbl_status.setText(tr("msg.reset_done", name=s_name))
 
     def on_remove_row(self, idx):
         if self._is_busy():
             return
         if 0 <= idx < len(self.folders):
-            if idx != self.selected_idx:
-                self._save_current_edit_state()
+            self._save_current_edit_state()
             key = self._folder_key(idx)
             if key:
                 self.edit_states.pop(key, None)
+                self._prompted_project_keys.discard(key)
+                self._dirty_project_keys.discard(key)
             self.folders.pop(idx)
             w = self.rows.pop(idx)
             self.queue_layout.removeWidget(w)
@@ -1342,6 +2018,7 @@ class MainWindow(QMainWindow):
             self.selected_idx = -1
             if self.rows:
                 self.on_select_row(min(idx, len(self.rows) - 1))
+                self.btn_open_dir.setEnabled(bool(self.results))
             else:
                 self._reset_viewport()
             self._update_queue_counter()
@@ -1349,6 +2026,7 @@ class MainWindow(QMainWindow):
     def on_clear(self):
         if self._is_busy():
             return
+        self._flush_current_project()
         for w in self.rows:
             self.queue_layout.removeWidget(w)
             w.deleteLater()
@@ -1356,15 +2034,17 @@ class MainWindow(QMainWindow):
         self.folders.clear()
         self.results.clear()
         self.edit_states.clear()
+        self._prompted_project_keys.clear()
+        self._dirty_project_keys.clear()
         self.selected_idx = -1
         self.progress_bar.setValue(0)
-        self.lbl_status.setText("就绪")
+        self.lbl_status.setText(tr("app.ready"))
         self.lbl_progress_count.setText("")
         self._reset_viewport()
         self._update_queue_counter()
 
     def _reset_viewport(self):
-        self.lbl_viewport_title.setText("未选择试样")
+        self.lbl_viewport_title.setText(tr("app.no_specimen"))
         self.canvas.clear_image()
         self.inspector.reset_adjustments(emit=False)
         self.inspector.update_angle(0.0)
@@ -1375,6 +2055,10 @@ class MainWindow(QMainWindow):
         self.inspector.set_show_annotations_ui(True)
         self.inspector.update_eraser_count(0)
         self.inspector.update_scale_bar_custom_pos(None)
+        self.inspector.set_split_compare_ui(False)
+        self.canvas.set_split_compare(False)
+        self.inspector.set_phase_ui_off()
+        self.canvas.set_phase_analysis(False)
         self._set_viewport_tools_enabled(False)
         self.btn_open_img.setEnabled(False)
         self.btn_open_dir.setEnabled(bool(self.results))
@@ -1382,7 +2066,7 @@ class MainWindow(QMainWindow):
             val.setText("—")
 
     def on_browse_out(self):
-        folder = QFileDialog.getExistingDirectory(self, "选择拼接结果输出目录")
+        folder = QFileDialog.getExistingDirectory(self, tr("msg.pick_out_dir"))
         if folder:
             self.edit_out.setText(folder)
 
@@ -1392,13 +2076,10 @@ class MainWindow(QMainWindow):
         return None
 
     def _save_current_edit_state(self):
-        if self.selected_idx in self.results and self.canvas.has_image():
-            key = self._folder_key(self.selected_idx)
-            if key:
-                self.edit_states[key] = self.canvas.export_state()
+        self._flush_current_project()
 
     def on_select_row(self, idx):
-        if self._is_exporting() or not (0 <= idx < len(self.rows)):
+        if self._is_exporting() or (self.reblend_worker and self.reblend_worker.isRunning()) or not (0 <= idx < len(self.rows)):
             return
         if self.selected_idx != idx:
             self._save_current_edit_state()
@@ -1419,6 +2100,10 @@ class MainWindow(QMainWindow):
             self.inspector.set_show_annotations_ui(True)
             self.inspector.update_eraser_count(0)
             self.inspector.update_scale_bar_custom_pos(None)
+            self.inspector.set_split_compare_ui(False)
+            self.canvas.set_split_compare(False)
+            self.inspector.set_phase_ui_off()
+            self.canvas.set_phase_analysis(False)
             self._set_viewport_tools_enabled(False)
             self.btn_open_img.setEnabled(False)
             for _, val in (self._m_res, self._m_edges, self._m_mean, self._m_max, self._m_time):
@@ -1432,46 +2117,57 @@ class MainWindow(QMainWindow):
         key = self._folder_key(idx)
         if key:
             self.edit_states.pop(key, None)
-        self.results.pop(idx, None)
+            self._dirty_project_keys.discard(key)
+            self._prompted_project_keys.discard(key)
+        old_res = self.results.pop(idx, None)
+        if old_res is not None:
+            save_project(old_res, {})
         rw = self.rows[idx]
-        rw.set_state("pending", "待拼接", f"{rw.tile_count} 张", 0)
+        rw.set_state("pending", tr("row.pending"), tr("row.tiles_n", n=rw.tile_count), 0)
         self._launch_stitch_tasks([(idx, self.folders[idx])])
 
     def on_start(self):
         if self._is_busy():
             return
         if not self.folders:
-            QMessageBox.warning(self, "队列为空", "请先拖入或添加试样文件夹，或导入单张图片。")
+            QMessageBox.warning(self, tr("msg.queue_empty_title"), tr("msg.queue_empty_body"))
             return
 
         # Skip single-image items and already-completed samples by default
         multi_indices = [i for i in range(len(self.folders)) if not self.rows[i].is_single]
         if not multi_indices:
             QMessageBox.information(
-                self, "单图无需拼接",
-                "当前队列均为直接导入的单张图片，无需执行拼接。\n请点击右侧「检视面板」直接添加比例尺、文字/标号标注、橡皮擦修补并导出高清图。"
+                self, tr("msg.single_no_stitch_title"),
+                tr("msg.single_no_stitch_body")
             )
             return
 
         pending_tasks = [(i, self.folders[i]) for i in multi_indices if i not in self.results]
         if not pending_tasks:
             ret = QMessageBox.question(
-                self, "队列均已完成",
-                "当前队列中的全部多图试样均已有拼接结果。\n是否要全部重新拼接？\n（如只需重拼某一组，可在左侧右键该试样选择「重新拼接此试样」）",
+                self, tr("msg.all_done_title"),
+                tr("msg.all_done_body"),
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No
             )
             if ret != QMessageBox.Yes:
                 return
             for i in multi_indices:
-                self.results.pop(i, None)
+                old_r = self.results.pop(i, None)
+                if old_r is not None:
+                    save_project(old_r, {})
                 k = self._folder_key(i)
                 if k:
                     self.edit_states.pop(k, None)
+                    self._dirty_project_keys.discard(k)
+                    self._prompted_project_keys.discard(k)
+            if self.selected_idx in multi_indices:
+                self.canvas.clear_image()
+                self._set_viewport_tools_enabled(False)
             pending_tasks = [(i, self.folders[i]) for i in multi_indices]
 
         for idx, _ in pending_tasks:
             rw = self.rows[idx]
-            rw.set_state("pending", "待拼接", f"{rw.tile_count} 张", 0)
+            rw.set_state("pending", tr("row.pending"), tr("row.tiles_n", n=rw.tile_count), 0)
         self._launch_stitch_tasks(pending_tasks)
 
     def _launch_stitch_tasks(self, tasks):
@@ -1482,10 +2178,12 @@ class MainWindow(QMainWindow):
             out_format=self.fmt_control.value(),
             crop_black=self.sw_crop.isChecked(),
             save_preview=self.sw_preview.isChecked(),
+            flat_field=self.sw_flat_field.isChecked(),
         )
         self.worker.item_started.connect(self.on_item_started)
         self.worker.item_progress.connect(self.on_item_progress)
         self.worker.item_finished.connect(self.on_item_finished)
+        self.worker.item_cancelled.connect(self.on_item_cancelled)
         self.worker.item_failed.connect(self.on_item_failed)
         self.worker.all_finished.connect(self.on_all_finished)
         self.worker.start()
@@ -1493,7 +2191,11 @@ class MainWindow(QMainWindow):
     def on_stop(self):
         if self.worker and self.worker.isRunning():
             self.worker.cancel()
-            self.lbl_status.setText("正在停止")
+            self.lbl_status.setText(tr("app.stopping"))
+            self.btn_stop.setEnabled(False)
+        elif self.reblend_worker and self.reblend_worker.isRunning():
+            self.reblend_worker.cancel()
+            self.lbl_status.setText(tr("app.stopping"))
             self.btn_stop.setEnabled(False)
 
     def _set_running(self, running):
@@ -1508,20 +2210,26 @@ class MainWindow(QMainWindow):
         self.fmt_control.setEnabled(not running)
         self.sw_preview.setEnabled(not running)
         self.sw_crop.setEnabled(not running)
+        self.sw_flat_field.setEnabled(not running)
         self.edit_out.setEnabled(not running)
         self.btn_browse_out.setEnabled(not running)
+        self.btn_lang.setEnabled(not running)
         self.inspector.combo_eraser_mode.setEnabled(not running)
         self._engine_dot.setStyleSheet(
             f"background-color: {t['ACCENT_AMBER'] if running else t['SEMANTIC_OK']}; border-radius: 3px;"
         )
-        self._engine_lbl.setText("拼接中" if running else "就绪")
+        self._engine_lbl.setText(tr("app.stitching") if running else tr("app.ready"))
         self.inspector.btn_export.setEnabled((not running) and self.canvas.has_image())
+        self.inspector.btn_batch.setEnabled((not running) and bool(self.results))
+        can_hist = (not running) and self.canvas.has_image() and not self._is_exporting()
+        self.btn_undo.setEnabled(can_hist and self.canvas.can_undo())
+        self.btn_redo.setEnabled(can_hist and self.canvas.can_redo())
         self._logo_box.set_busy(running)
 
     # ==================== WORKER CALLBACKS ====================
     def on_item_started(self, row):
         rw = self.rows[row]
-        rw.set_state("running", "0%", f"{rw.tile_count} 张 · 读取原图", 0)
+        rw.set_state("running", "0%", tr("row.loading_tiles", n=rw.tile_count), 0)
         self.on_select_row(row)
         self.progress_bar.setValue(0)
         self.lbl_progress_count.setText(f"{len(self.results)} / {len(self.folders)}")
@@ -1529,30 +2237,35 @@ class MainWindow(QMainWindow):
     def on_item_progress(self, row, pct, msg):
         short = msg.split("] ", 1)[1] if "] " in msg else msg
         rw = self.rows[row]
-        rw.set_state("running", f"{pct}%", f"{rw.tile_count} 张 · {short}", pct)
+        rw.set_state("running", f"{pct}%", f"{tr('row.tiles_n', n=rw.tile_count)} · {short}", pct)
         self.progress_bar.setValue(pct)
         self.lbl_status.setText(short)
 
     def on_item_finished(self, row, res):
         self.results[row] = res
         rw = self.rows[row]
-        rw.set_state("done", f"{res['mean_err_px']:.2f} px", f"{rw.tile_count} 张", 100)
+        rw.set_state("done", f"{res['mean_err_px']:.2f} px", tr("row.tiles_n", n=rw.tile_count), 100)
         self._update_queue_counter()
         self.lbl_progress_count.setText(f"{len(self.results)} / {len(self.folders)}")
         if self.selected_idx == row:
             self._show_result(res)
 
+    def on_item_cancelled(self, row):
+        rw = self.rows[row]
+        rw.set_state("pending", tr("row.stopped"), tr("row.tiles_n", n=rw.tile_count), 0)
+        self.lbl_status.setText(f"{rw.name}: {tr('row.stopped')}")
+
     def on_item_failed(self, row, err_msg):
         rw = self.rows[row]
-        rw.set_state("error", "失败", err_msg[:18], 0)
-        self.lbl_status.setText(f"{rw.name}：{err_msg}")
+        rw.set_state("error", tr("row.failed"), err_msg[:18], 0)
+        self.lbl_status.setText(f"{rw.name}: {err_msg}")
 
     def on_all_finished(self):
         self._set_running(False)
         self.inspector.btn_export.setEnabled(self.canvas.has_image() and not self._is_busy())
         ok = len(self.results)
         total = len(self.folders)
-        self.lbl_status.setText(f"已完成 {ok} / {total} 组")
+        self.lbl_status.setText(tr("msg.all_finished", ok=ok, total=total))
         self.lbl_progress_count.setText(f"{ok} / {total}")
         if ok > 0:
             self.btn_open_dir.setEnabled(True)
@@ -1564,31 +2277,60 @@ class MainWindow(QMainWindow):
 
         key = self._folder_key(self.selected_idx)
         saved_state = self.edit_states.get(key) if key else None
+        if saved_state is None and key and key not in self._prompted_project_keys:
+            disk_state = load_project(res)
+            self._prompted_project_keys.add(key)
+            if disk_state is not None:
+                summary = summarize_project(disk_state)
+                box = QMessageBox(self)
+                box.setWindowTitle(tr("msg.restore_title"))
+                box.setText(tr("msg.restore_body", name=res.get("sample", ""), summary=summary))
+                btn_restore = box.addButton(tr("msg.restore_yes"), QMessageBox.AcceptRole)
+                btn_clean = box.addButton(tr("msg.restore_no"), QMessageBox.RejectRole)
+                box.setDefaultButton(btn_restore)
+                box.exec_()
+                if box.clickedButton() == btn_restore:
+                    saved_state = disk_state
+                    self.edit_states[key] = saved_state
+                    self._dirty_project_keys.add(key)
+                else:
+                    saved_state = None
+                    self._dirty_project_keys.discard(key)
 
         self.canvas.set_image(
             show_path,
             full_size=(res["canvas_w"], res["canvas_h"]),
             tile_boxes=res.get("tile_boxes", []),
             saved_state=saved_state,
+            full_path=full_p,
         )
         if saved_state:
             self.inspector.set_adjustments_ui(
                 saved_state.get("brightness", 0),
                 saved_state.get("contrast", 1.0),
                 saved_state.get("sharpness", 0.0),
+                saved_state.get("auto_wb", False),
+                saved_state.get("clahe", 0.0),
             )
             self.inspector.update_angle(saved_state.get("rotation_deg", 0.0))
             self.inspector.update_crop(saved_state.get("crop_rect", None))
             self.inspector.set_show_measurements_ui(saved_state.get("show_measurements", True))
             self.inspector.set_show_annotations_ui(saved_state.get("show_annotations", True))
+            if isinstance(saved_state.get("scale_bar"), dict):
+                self.inspector.apply_scale_bar_state(saved_state["scale_bar"])
         else:
             self.inspector.reset_adjustments(emit=False)
             self.inspector.update_angle(0.0)
             self.inspector.update_crop(None)
             self.inspector.set_show_measurements_ui(True)
             self.inspector.set_show_annotations_ui(True)
+        self.inspector.set_split_compare_ui(False)
+        self.canvas.set_split_compare(False)
+        self.inspector.set_phase_ui_off()
+        self.canvas.set_phase_analysis(False)
         self.canvas.set_show_level_guide(False)
         self.canvas.set_scale_bar(*self.inspector.scale_bar_values(), preserve_custom_pos=True)
+        self.canvas.set_measurement_kind(self.inspector.measurement_kind())
         self.canvas.set_measurement_options(*self.inspector.measurement_options(), apply_to_selected=False)
         self.canvas.set_annotation_options(*self.inspector.annotation_options(), apply_to_selected=False)
         self.canvas.set_eraser_options(*self.inspector.eraser_options())
@@ -1601,7 +2343,7 @@ class MainWindow(QMainWindow):
         mp = res["canvas_w"] * res["canvas_h"] / 1e6
         self._m_res[1].setText(f"{res['canvas_w']:,} × {res['canvas_h']:,} ({mp:.1f} MP)")
         edges = res.get("edges")
-        self._m_edges[1].setText(f"{edges} 条" if edges else "—")
+        self._m_edges[1].setText(tr("ft.edges_val", n=edges) if edges else "—")
         mean_e = res.get("mean_err_px")
         max_e = res.get("max_err_px")
         elap = res.get("elapsed_s")
@@ -1613,10 +2355,11 @@ class MainWindow(QMainWindow):
     def on_export_edited(self):
         if self.selected_idx not in self.results or self._is_busy():
             return
+        self._flush_current_project()
         res = self.results[self.selected_idx]
         src_path = res["full_path"]
         if not os.path.isfile(src_path):
-            QMessageBox.warning(self, "原图不存在", f"找不到全分辨率原图：{src_path}")
+            QMessageBox.warning(self, tr("msg.src_missing_title"), tr("msg.src_missing_body", path=src_path))
             return
 
         ext = self.fmt_control.value()
@@ -1627,14 +2370,14 @@ class MainWindow(QMainWindow):
             default_name = os.path.join(default_dir, f"{res['sample']}_edited_v{ver}.{ext}")
             ver += 1
         filter_map = {
-            "jpg": "JPG 图像 (*.jpg)",
-            "png": "PNG 无损 (*.png)",
-            "tif": "TIFF 无损 (*.tif)",
+            "jpg": "JPG (*.jpg)",
+            "png": "PNG (*.png)",
+            "tif": "TIFF (*.tif)",
         }
         all_filters = ";;".join(filter_map.values())
         init_filter = filter_map.get(ext, filter_map["jpg"])
         dst_path, selected_filter = QFileDialog.getSaveFileName(
-            self, "导出高清编辑图", default_name, all_filters, init_filter
+            self, tr("msg.export_save_title"), default_name, all_filters, init_filter
         )
         if not dst_path:
             return
@@ -1646,7 +2389,7 @@ class MainWindow(QMainWindow):
             else:
                 dst_path += ".jpg"
 
-        b, c, s = self.inspector.adjustment_values()
+        b, c, s, auto_wb, clahe = self.inspector.adjustment_values()
         show_sb, um_px, bar_um, bar_pos, bar_style, bar_color = self.inspector.scale_bar_values()
         kwargs = {
             "src_path": src_path,
@@ -1654,6 +2397,9 @@ class MainWindow(QMainWindow):
             "brightness": b,
             "contrast": c,
             "sharpness": s,
+            "auto_wb": auto_wb,
+            "wb_gains": self.canvas.wb_gains(),
+            "clahe_strength": clahe,
             "rotation_deg": self.canvas.rotation_deg(),
             "crop_rect": self.canvas.crop_rect(),
             "measurements": self.canvas.measurements() if self.canvas.show_measurements() else [],
@@ -1670,7 +2416,8 @@ class MainWindow(QMainWindow):
         }
 
         self.inspector.btn_export.setEnabled(False)
-        self.inspector.btn_export.setText("正在导出全分辨率图...")
+        self.inspector.btn_batch.setEnabled(False)
+        self.inspector.btn_export.setText(tr("ins.exporting"))
         self.btn_start.setEnabled(False)
         self.btn_clear.setEnabled(False)
         self.drop_zone.setEnabled(False)
@@ -1683,19 +2430,46 @@ class MainWindow(QMainWindow):
         self._mode_box.setEnabled(False)
         self.edit_out.setEnabled(False)
         self.btn_browse_out.setEnabled(False)
-        self.progress_bar.setRange(0, 0)
-        self.lbl_status.setText("正在烘焙导出高清编辑图")
+        self.btn_lang.setEnabled(False)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(2)
+        self.lbl_status.setText(tr("msg.export_baking"))
+        t = theme.current
+        self._engine_dot.setStyleSheet(f"background-color: {t['ACCENT_AMBER']}; border-radius: 3px;")
+        self._engine_lbl.setText(tr("app.exporting"))
         self._logo_box.set_busy(True)
 
         self.export_worker = ExportWorker(kwargs)
+        self.export_worker.progress.connect(self._on_export_progress)
         self.export_worker.finished_ok.connect(self._on_export_done)
+        self.export_worker.cancelled.connect(self._on_export_cancelled)
         self.export_worker.failed.connect(self._on_export_failed)
         self.export_worker.start()
 
+    def _on_export_progress(self, pct, msg):
+        if self._is_closing:
+            return
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(int(pct))
+        if msg:
+            self.lbl_status.setText(msg)
+
     def _restore_after_export(self):
-        self._logo_box.set_busy(self._is_stitching())
-        self.inspector.btn_export.setText("导出高清编辑图")
+        busy = self._is_stitching() or self._ai_busy
+        t = theme.current
+        self._engine_dot.setStyleSheet(
+            f"background-color: {t['ACCENT_AMBER'] if busy else t['SEMANTIC_OK']}; border-radius: 3px;"
+        )
+        if self._is_stitching():
+            self._engine_lbl.setText(tr("app.stitching"))
+        elif self._ai_busy:
+            self._engine_lbl.setText(tr("app.ai_busy"))
+        else:
+            self._engine_lbl.setText(tr("app.ready"))
+        self._logo_box.set_busy(busy)
+        self.inspector.btn_export.setText(tr("ins.export_hd"))
         self.inspector.btn_export.setEnabled(self.canvas.has_image() and not self._is_stitching())
+        self.inspector.btn_batch.setEnabled(bool(self.results) and not self._is_stitching())
         self.btn_start.setEnabled(not self._is_stitching())
         self.btn_clear.setEnabled(len(self.folders) > 0 and not self._is_stitching())
         self.drop_zone.setEnabled(not self._is_stitching())
@@ -1708,24 +2482,33 @@ class MainWindow(QMainWindow):
         self._mode_box.setEnabled(True)
         self.edit_out.setEnabled(not self._is_stitching())
         self.btn_browse_out.setEnabled(not self._is_stitching())
+        self.btn_lang.setEnabled(not self._is_stitching())
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
 
     def _on_export_done(self, dst_path, w, h):
         self._restore_after_export()
-        self.lbl_status.setText(f"已导出：{os.path.basename(dst_path)} ({w:,}×{h:,})")
+        self.lbl_status.setText(tr("msg.export_done_status", name=os.path.basename(dst_path), w=w, h=h))
+        if self._is_closing:
+            return
         ret = QMessageBox.question(
-            self, "导出完成",
-            f"高清编辑图已保存：\n{dst_path}\n尺寸：{w:,} × {h:,} px\n\n是否立即打开查看？",
+            self, tr("msg.export_done_title"),
+            tr("msg.export_done_body", path=dst_path, w=w, h=h),
             QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes
         )
         if ret == QMessageBox.Yes and os.path.isfile(dst_path):
             self._safe_startfile(dst_path)
 
+    def _on_export_cancelled(self):
+        self._restore_after_export()
+        self.lbl_status.setText(tr("row.cancelled"))
+
     def _on_export_failed(self, err):
         self._restore_after_export()
-        self.lbl_status.setText("导出失败")
-        QMessageBox.critical(self, "导出失败", err)
+        self.lbl_status.setText(tr("msg.export_failed"))
+        if self._is_closing:
+            return
+        QMessageBox.critical(self, tr("msg.export_failed"), err)
 
     def on_open_image(self):
         if self.selected_idx in self.results:
